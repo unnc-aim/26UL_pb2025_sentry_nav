@@ -64,7 +64,21 @@ def launch_localization(context):
             "nav2_amcl::AmclNode",
             "amcl",
         )
-        localizer_params.append({"set_initial_pose": False})
+        init_x = float(LaunchConfiguration("initial_pose_x").perform(context))
+        init_y = float(LaunchConfiguration("initial_pose_y").perform(context))
+        init_yaw = float(LaunchConfiguration("initial_pose_yaw").perform(context))
+        localizer_params.append(
+            {
+                "set_initial_pose": True,
+                "always_reset_initial_pose": False,
+                "initial_pose": {
+                    "x": init_x,
+                    "y": init_y,
+                    "z": 0.0,
+                    "yaw": init_yaw,
+                },
+            }
+        )
     else:
         package = name = "small_gicp_relocalization"
         executable = "small_gicp_relocalization_node"
@@ -195,8 +209,8 @@ def generate_launch_description():
             DeclareLaunchArgument("container_name", default_value="nav2_container"),
             DeclareLaunchArgument("use_respawn", default_value="False"),
             DeclareLaunchArgument("log_level", default_value="info"),
-            DeclareLaunchArgument("initial_pose_x", default_value="0.7"),
-            DeclareLaunchArgument("initial_pose_y", default_value="0.5"),
+            DeclareLaunchArgument("initial_pose_x", default_value="0.78"),
+            DeclareLaunchArgument("initial_pose_y", default_value="-3.34"),
             DeclareLaunchArgument("initial_pose_yaw", default_value="0.0"),
             OpaqueFunction(function=launch_localization),
         ]

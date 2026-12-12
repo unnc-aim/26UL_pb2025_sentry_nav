@@ -172,7 +172,12 @@ amcl:
     global_frame_id: map
     scan_topic: obstacle_scan
     robot_model_type: nav2_amcl::OmniMotionModel
-    set_initial_pose: false
+    set_initial_pose: true
+    initial_pose:
+      x: 0.78
+      y: -3.34
+      z: 0.0
+      yaw: 0.0
     min_particles: 2000
     max_particles: 15000
     max_beams: 100
@@ -192,12 +197,12 @@ amcl:
     update_min_d: 0.05
     resample_interval: 1
     transform_tolerance: 0.3
-    recovery_alpha_fast: 0.1
-    recovery_alpha_slow: 0.001
+    recovery_alpha_fast: 0.0
+    recovery_alpha_slow: 0.0
     save_pose_rate: -1.0
     use_sim_time: false
     tf_broadcast: true
-    always_reset_initial_pose: true
+    always_reset_initial_pose: false
 
 small_gicp_relocalization:
   ros__parameters:

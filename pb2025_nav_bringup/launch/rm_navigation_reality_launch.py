@@ -27,7 +27,12 @@ from launch.actions import (
 )
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, TextSubstitution
+from launch.substitutions import (
+    LaunchConfiguration,
+    PathJoinSubstitution,
+    PythonExpression,
+    TextSubstitution,
+)
 from launch_ros.actions import Node
 from launch_ros.descriptions import ParameterFile
 from nav2_common.launch import RewrittenYaml
@@ -42,6 +47,7 @@ def generate_launch_description():
     namespace = LaunchConfiguration("namespace")
     slam = LaunchConfiguration("slam")
     auto_global_localization = LaunchConfiguration("auto_global_localization")
+    auto_local_localization = LaunchConfiguration("auto_local_localization")
     world = LaunchConfiguration("world")
     map_yaml_file = LaunchConfiguration("map")
     prior_pcd_file = LaunchConfiguration("prior_pcd_file")
@@ -57,6 +63,21 @@ def generate_launch_description():
     initial_pose_x = LaunchConfiguration("initial_pose_x")
     initial_pose_y = LaunchConfiguration("initial_pose_y")
     initial_pose_yaw = LaunchConfiguration("initial_pose_yaw")
+    use_referee_color = LaunchConfiguration("use_referee_color")
+    referee_color_topic = LaunchConfiguration("referee_color_topic")
+    red_initial_pose_x = LaunchConfiguration("red_initial_pose_x")
+    red_initial_pose_y = LaunchConfiguration("red_initial_pose_y")
+    red_initial_pose_yaw = LaunchConfiguration("red_initial_pose_yaw")
+    blue_initial_pose_x = LaunchConfiguration("blue_initial_pose_x")
+    blue_initial_pose_y = LaunchConfiguration("blue_initial_pose_y")
+    blue_initial_pose_yaw = LaunchConfiguration("blue_initial_pose_yaw")
+    initial_pose_cov_x = LaunchConfiguration("initial_pose_cov_x")
+    initial_pose_cov_y = LaunchConfiguration("initial_pose_cov_y")
+    initial_pose_cov_yaw = LaunchConfiguration("initial_pose_cov_yaw")
+    init_gimbal_scan = LaunchConfiguration("init_gimbal_scan")
+    init_gimbal_scan_yaw_vel = LaunchConfiguration("init_gimbal_scan_yaw_vel")
+    init_nomotion_interval = LaunchConfiguration("init_nomotion_interval")
+    init_timeout_seconds = LaunchConfiguration("init_timeout_seconds")
 
     default_log_dir = os.path.abspath(
         os.path.join(
@@ -87,8 +108,14 @@ def generate_launch_description():
 
     declare_auto_global_localization_cmd = DeclareLaunchArgument(
         "auto_global_localization",
+        default_value="False",
+        description="Opt-in full-map AMCL global initialization (disable on symmetric RM fields)",
+    )
+
+    declare_auto_local_localization_cmd = DeclareLaunchArgument(
+        "auto_local_localization",
         default_value="True",
-        description="Request AMCL global initialization in saved-map mode",
+        description="Seed AMCL locally around initial_pose_x/y/yaw in saved-map mode",
     )
 
     declare_world_cmd = DeclareLaunchArgument(
@@ -173,13 +200,13 @@ def generate_launch_description():
 
     declare_initial_pose_x_cmd = DeclareLaunchArgument(
         "initial_pose_x",
-        default_value="0.7",
+        default_value="0.78",
         description="Robot initial x position in the map frame",
     )
 
     declare_initial_pose_y_cmd = DeclareLaunchArgument(
         "initial_pose_y",
-        default_value="0.5",
+        default_value="-3.34",
         description="Robot initial y position in the map frame",
     )
 
@@ -187,6 +214,96 @@ def generate_launch_description():
         "initial_pose_yaw",
         default_value="0.0",
         description="Robot initial yaw in the map frame",
+    )
+
+    declare_use_referee_color_cmd = DeclareLaunchArgument(
+        "use_referee_color",
+        default_value="True",
+        description="Auto-select red/blue spawn pose prior from /referee/parsed/common/self_color",
+    )
+
+    declare_referee_color_topic_cmd = DeclareLaunchArgument(
+        "referee_color_topic",
+        default_value="/referee/parsed/common/self_color",
+        description="Referee SelfColor topic for red/blue spawn selection",
+    )
+
+    declare_red_initial_pose_x_cmd = DeclareLaunchArgument(
+        "red_initial_pose_x",
+        default_value="0.25",
+        description="Red team spawn X in map frame (field_20261212 red spawn point)",
+    )
+
+    declare_red_initial_pose_y_cmd = DeclareLaunchArgument(
+        "red_initial_pose_y",
+        default_value="0.87",
+        description="Red team spawn Y in map frame (field_20261212 red spawn point)",
+    )
+
+    declare_red_initial_pose_yaw_cmd = DeclareLaunchArgument(
+        "red_initial_pose_yaw",
+        default_value="0.0",
+        description="Red team spawn yaw in map frame",
+    )
+
+    declare_blue_initial_pose_x_cmd = DeclareLaunchArgument(
+        "blue_initial_pose_x",
+        default_value="0.78",
+        description="Blue team spawn X in map frame (update for official competition field)",
+    )
+
+    declare_blue_initial_pose_y_cmd = DeclareLaunchArgument(
+        "blue_initial_pose_y",
+        default_value="-3.34",
+        description="Blue team spawn Y in map frame (update for official competition field)",
+    )
+
+    declare_blue_initial_pose_yaw_cmd = DeclareLaunchArgument(
+        "blue_initial_pose_yaw",
+        default_value="0.0",
+        description="Blue team spawn yaw in map frame",
+    )
+
+    declare_initial_pose_cov_x_cmd = DeclareLaunchArgument(
+        "initial_pose_cov_x",
+        default_value="0.25",
+        description="Initial AMCL X covariance (m^2) for local spawn-pose seeding",
+    )
+
+    declare_initial_pose_cov_y_cmd = DeclareLaunchArgument(
+        "initial_pose_cov_y",
+        default_value="0.25",
+        description="Initial AMCL Y covariance (m^2) for local spawn-pose seeding",
+    )
+
+    declare_initial_pose_cov_yaw_cmd = DeclareLaunchArgument(
+        "initial_pose_cov_yaw",
+        default_value="3.0",
+        description="Initial AMCL yaw covariance (rad^2); 3.0 covers full 360-deg heading around fixed spawn",
+    )
+
+    declare_init_gimbal_scan_cmd = DeclareLaunchArgument(
+        "init_gimbal_scan",
+        default_value="True",
+        description="Slowly rotate yaw gimbal via /gimbal_scan_cmd during AMCL initialization (effective in autonomous/nav mode)",
+    )
+
+    declare_init_gimbal_scan_yaw_vel_cmd = DeclareLaunchArgument(
+        "init_gimbal_scan_yaw_vel",
+        default_value="0.8",
+        description="Gimbal yaw scan speed (rad/s) during AMCL initialization",
+    )
+
+    declare_init_nomotion_interval_cmd = DeclareLaunchArgument(
+        "init_nomotion_interval",
+        default_value="0.15",
+        description="Interval (s) between AMCL request_nomotion_update calls during initialization",
+    )
+
+    declare_init_timeout_seconds_cmd = DeclareLaunchArgument(
+        "init_timeout_seconds",
+        default_value="35",
+        description="Maximum wait time (s) for AMCL initialization convergence",
     )
 
     ros_log_dir_envvar = SetEnvironmentVariable("ROS_LOG_DIR", log_dir)
@@ -261,11 +378,76 @@ def generate_launch_description():
                 package="pb2025_nav_bringup",
                 executable="amcl_initializer.py",
                 namespace=namespace,
+                condition=IfCondition(
+                    PythonExpression(
+                        [
+                            "'",
+                            auto_local_localization,
+                            "'.lower() == 'true' and '",
+                            auto_global_localization,
+                            "'.lower() != 'true'",
+                        ]
+                    )
+                ),
+                arguments=[
+                    "--initial-x",
+                    initial_pose_x,
+                    "--initial-y",
+                    initial_pose_y,
+                    "--initial-yaw",
+                    initial_pose_yaw,
+                    "--use-referee-color",
+                    use_referee_color,
+                    "--referee-color-topic",
+                    referee_color_topic,
+                    "--red-initial-x",
+                    red_initial_pose_x,
+                    "--red-initial-y",
+                    red_initial_pose_y,
+                    "--red-initial-yaw",
+                    red_initial_pose_yaw,
+                    "--blue-initial-x",
+                    blue_initial_pose_x,
+                    "--blue-initial-y",
+                    blue_initial_pose_y,
+                    "--blue-initial-yaw",
+                    blue_initial_pose_yaw,
+                    "--cov-x",
+                    initial_pose_cov_x,
+                    "--cov-y",
+                    initial_pose_cov_y,
+                    "--cov-yaw",
+                    initial_pose_cov_yaw,
+                    "--gimbal-scan",
+                    init_gimbal_scan,
+                    "--gimbal-scan-yaw-vel",
+                    init_gimbal_scan_yaw_vel,
+                    "--nomotion-interval",
+                    init_nomotion_interval,
+                    "--seconds",
+                    init_timeout_seconds,
+                    "--output",
+                    PathJoinSubstitution([log_dir, "localization.json"]),
+                ],
+                parameters=[{"use_sim_time": use_sim_time}],
+                remappings=[("/tf", "tf"), ("/tf_static", "tf_static")],
+                output="screen",
+            ),
+            Node(
+                package="pb2025_nav_bringup",
+                executable="amcl_initializer.py",
+                namespace=namespace,
                 condition=IfCondition(auto_global_localization),
                 arguments=[
                     "--globalize",
+                    "--gimbal-scan",
+                    init_gimbal_scan,
+                    "--gimbal-scan-yaw-vel",
+                    init_gimbal_scan_yaw_vel,
+                    "--nomotion-interval",
+                    init_nomotion_interval,
                     "--seconds",
-                    "15",
+                    init_timeout_seconds,
                     "--output",
                     PathJoinSubstitution([log_dir, "localization.json"]),
                 ],
@@ -291,6 +473,7 @@ def generate_launch_description():
     ld.add_action(declare_namespace_cmd)
     ld.add_action(declare_slam_cmd)
     ld.add_action(declare_auto_global_localization_cmd)
+    ld.add_action(declare_auto_local_localization_cmd)
     ld.add_action(declare_world_cmd)
     ld.add_action(declare_map_yaml_cmd)
     ld.add_action(declare_prior_pcd_file_cmd)
@@ -306,6 +489,21 @@ def generate_launch_description():
     ld.add_action(declare_initial_pose_x_cmd)
     ld.add_action(declare_initial_pose_y_cmd)
     ld.add_action(declare_initial_pose_yaw_cmd)
+    ld.add_action(declare_use_referee_color_cmd)
+    ld.add_action(declare_referee_color_topic_cmd)
+    ld.add_action(declare_red_initial_pose_x_cmd)
+    ld.add_action(declare_red_initial_pose_y_cmd)
+    ld.add_action(declare_red_initial_pose_yaw_cmd)
+    ld.add_action(declare_blue_initial_pose_x_cmd)
+    ld.add_action(declare_blue_initial_pose_y_cmd)
+    ld.add_action(declare_blue_initial_pose_yaw_cmd)
+    ld.add_action(declare_initial_pose_cov_x_cmd)
+    ld.add_action(declare_initial_pose_cov_y_cmd)
+    ld.add_action(declare_initial_pose_cov_yaw_cmd)
+    ld.add_action(declare_init_gimbal_scan_cmd)
+    ld.add_action(declare_init_gimbal_scan_yaw_vel_cmd)
+    ld.add_action(declare_init_nomotion_interval_cmd)
+    ld.add_action(declare_init_timeout_seconds_cmd)
     ld.add_action(ros_log_dir_envvar)
     ld.add_action(log_info_action)
 

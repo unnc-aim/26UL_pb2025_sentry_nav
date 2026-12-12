@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Initialize native AMCL and report fresh localization data."""
+"""Initialize native AMCL (local spawn-pose prior by default, optional --globalize) and report fresh localization data."""
 import argparse
 from collections import deque
 import json
@@ -13,16 +13,93 @@ from lifecycle_msgs.msg import State
 from lifecycle_msgs.srv import GetState
 from nav_msgs.msg import OccupancyGrid
 from rclpy.logging import get_logging_directory
-from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Bool
 from std_srvs.srv import Empty
 from tf2_ros import Buffer, TransformListener
 
+try:
+    from pb_rm_interfaces.msg import GimbalCmd
+except ImportError:
+    GimbalCmd = None
+
+try:
+    from dji_referee_protocol.msg import SelfColor
+except ImportError:
+    SelfColor = None
+
+COLOR_UNKNOWN = 0
+COLOR_RED = 1
+COLOR_BLUE = 2
+COLOR_NAMES = {
+    COLOR_UNKNOWN: 'unknown',
+    COLOR_RED: 'red',
+    COLOR_BLUE: 'blue',
+}
+
+
+def select_prior_pose(color_code, default_pose, red_pose, blue_pose):
+    """Select (team_label, (x, y, yaw)) based on referee SelfColor code."""
+    if color_code == COLOR_RED:
+        return 'red', red_pose
+    if color_code == COLOR_BLUE:
+        return 'blue', blue_pose
+    return 'fallback', default_pose
+
+
+def _parse_bool(value):
+    if isinstance(value, bool):
+        return value
+    lowered = str(value).strip().lower()
+    if lowered in ('1', 'true', 't', 'yes', 'y', 'on'):
+        return True
+    if lowered in ('0', 'false', 'f', 'no', 'n', 'off'):
+        return False
+    raise argparse.ArgumentTypeError(f'Invalid boolean value: {value!r}')
+
+
+def build_gimbal_scan_msg(stamp, yaw_vel, pitch_vel=0.0,
+                          yaw_min=-3.14, yaw_max=3.14,
+                          pitch_min=-0.3, pitch_max=0.3):
+    """Build a VELOCITY-mode GimbalCmd for universal_controller_hub /gimbal_scan_cmd."""
+    msg = GimbalCmd()
+    msg.header.stamp = stamp
+    msg.yaw_type = GimbalCmd.VELOCITY
+    msg.pitch_type = GimbalCmd.VELOCITY
+    msg.velocity.yaw = float(yaw_vel)
+    msg.velocity.pitch = float(pitch_vel)
+    msg.velocity.yaw_min_range = float(yaw_min)
+    msg.velocity.yaw_max_range = float(yaw_max)
+    msg.velocity.pitch_min_range = float(pitch_min)
+    msg.velocity.pitch_max_range = float(pitch_max)
+    return msg
+
 
 def yaw(q):
     return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+
+
+def build_initial_pose_msg(stamp, x, y, yaw_rad, cov_x, cov_y, cov_yaw):
+    """Build a map-frame PoseWithCovarianceStamped prior around the spawn pose."""
+    msg = PoseWithCovarianceStamped()
+    msg.header.frame_id = 'map'
+    msg.header.stamp = stamp
+    msg.pose.pose.position.x = float(x)
+    msg.pose.pose.position.y = float(y)
+    msg.pose.pose.position.z = 0.0
+    half = 0.5 * float(yaw_rad)
+    msg.pose.pose.orientation.x = 0.0
+    msg.pose.pose.orientation.y = 0.0
+    msg.pose.pose.orientation.z = math.sin(half)
+    msg.pose.pose.orientation.w = math.cos(half)
+    cov = [0.0] * 36
+    cov[0] = float(cov_x)
+    cov[7] = float(cov_y)
+    cov[35] = float(cov_yaw)
+    msg.pose.covariance = cov
+    return msg
 
 
 def aligned_pair(poses, scans, tolerance=.025):
@@ -63,14 +140,71 @@ def pose_status(pose, scan, now, initialized_at):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--seconds', type=float, default=30)
-    parser.add_argument('--globalize', action='store_true')
+    parser.add_argument('--seconds', type=float, default=35.0)
+    parser.add_argument('--stable-seconds', type=float, default=3.0)
+    parser.add_argument('--nomotion-interval', type=float, default=0.15,
+                        help='Interval in seconds between request_nomotion_update calls (default 0.15)')
+    parser.add_argument('--globalize', action='store_true',
+                        help='Opt-in full-map global localization instead of local spawn-pose seeding')
+    parser.add_argument('--initial-x', type=float, default=0.78)
+    parser.add_argument('--initial-y', type=float, default=-3.34)
+    parser.add_argument('--initial-yaw', type=float, default=0.0)
+    parser.add_argument('--use-referee-color', type=_parse_bool, default=False,
+                        help='Select red/blue spawn prior from /referee/parsed/common/self_color (True/False)')
+    parser.add_argument('--referee-color-topic', type=str, default='/referee/parsed/common/self_color',
+                        help='Referee SelfColor topic name (BEST_EFFORT QoS)')
+    parser.add_argument('--referee-color-timeout', type=float, default=2.5,
+                        help='Extra seconds to wait for RED/BLUE color after AMCL is ready before falling back')
+    parser.add_argument('--red-initial-x', type=float, default=0.25)
+    parser.add_argument('--red-initial-y', type=float, default=0.87)
+    parser.add_argument('--red-initial-yaw', type=float, default=0.0)
+    parser.add_argument('--blue-initial-x', type=float, default=0.78)
+    parser.add_argument('--blue-initial-y', type=float, default=-3.34)
+    parser.add_argument('--blue-initial-yaw', type=float, default=0.0)
+    parser.add_argument('--cov-x', type=float, default=0.25,
+                        help='Initial X variance in m^2 (default 0.25 -> std 0.5m)')
+    parser.add_argument('--cov-y', type=float, default=0.25,
+                        help='Initial Y variance in m^2 (default 0.25 -> std 0.5m)')
+    parser.add_argument('--cov-yaw', type=float, default=3.0,
+                        help='Initial yaw variance in rad^2 (default 3.0 -> std ~100 deg for 360-deg heading search at fixed spawn)')
+    parser.add_argument('--gimbal-scan', type=_parse_bool, default=False,
+                        help='Publish slow yaw scan commands on /gimbal_scan_cmd while AMCL converges (True/False)')
+    parser.add_argument('--gimbal-scan-yaw-vel', type=float, default=0.8,
+                        help='Gimbal yaw scan angular velocity in rad/s during initialization (default 0.8)')
+    parser.add_argument('--gimbal-yaw-min', type=float, default=-3.14,
+                        help='Gimbal yaw scan lower bound in rad (default -3.14)')
+    parser.add_argument('--gimbal-yaw-max', type=float, default=3.14,
+                        help='Gimbal yaw scan upper bound in rad (default 3.14)')
+    parser.add_argument('--gimbal-scan-hz', type=float, default=10.0,
+                        help='Publish rate in Hz for /gimbal_scan_cmd (>2 Hz required for Hub 0.5s watchdog)')
     parser.add_argument(
         '--output', type=Path,
         default=Path(get_logging_directory()) / 'global_localization.json')
     args, ros_args = parser.parse_known_args()
-    if not math.isfinite(args.seconds) or args.seconds <= 0:
-        parser.error('--seconds must be positive and finite')
+
+    for name, val in (('--seconds', args.seconds), ('--stable-seconds', args.stable_seconds),
+                      ('--nomotion-interval', args.nomotion_interval),
+                      ('--cov-x', args.cov_x), ('--cov-y', args.cov_y), ('--cov-yaw', args.cov_yaw),
+                      ('--gimbal-scan-hz', args.gimbal_scan_hz)):
+        if not math.isfinite(val) or val <= 0:
+            parser.error(f'{name} must be positive and finite')
+    if not math.isfinite(args.referee_color_timeout) or args.referee_color_timeout < 0:
+        parser.error('--referee-color-timeout must be non-negative and finite')
+    for name, val in (('--initial-x', args.initial_x), ('--initial-y', args.initial_y),
+                      ('--initial-yaw', args.initial_yaw),
+                      ('--red-initial-x', args.red_initial_x), ('--red-initial-y', args.red_initial_y),
+                      ('--red-initial-yaw', args.red_initial_yaw),
+                      ('--blue-initial-x', args.blue_initial_x), ('--blue-initial-y', args.blue_initial_y),
+                      ('--blue-initial-yaw', args.blue_initial_yaw),
+                      ('--gimbal-scan-yaw-vel', args.gimbal_scan_yaw_vel),
+                      ('--gimbal-yaw-min', args.gimbal_yaw_min), ('--gimbal-yaw-max', args.gimbal_yaw_max)):
+        if not math.isfinite(val):
+            parser.error(f'{name} must be finite')
+    if args.gimbal_yaw_min >= args.gimbal_yaw_max:
+        parser.error('--gimbal-yaw-min must be less than --gimbal-yaw-max')
+    if args.gimbal_scan_yaw_vel < 0:
+        parser.error('--gimbal-scan-yaw-vel must be non-negative')
+
     rclpy.init(args=ros_args)
     node = rclpy.create_node('acceptance_localization_probe')
     scans, poses, maps = deque(maxlen=200), deque(maxlen=100), deque(maxlen=1)
@@ -81,10 +215,71 @@ def main():
     buffer = Buffer()
     listener = TransformListener(buffer, node)
     publisher = node.create_publisher(Bool, 'acceptance/localization_ready', 1)
+    initialpose_pub = node.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
+    gimbal_scan_enabled = bool(args.gimbal_scan and args.gimbal_scan_yaw_vel > 0.0 and GimbalCmd is not None)
+    gimbal_scan_pub = None
+    if gimbal_scan_enabled:
+        gimbal_scan_qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        gimbal_scan_pub = node.create_publisher(GimbalCmd, 'gimbal_scan_cmd', gimbal_scan_qos)
+    referee_color_enabled = bool(args.use_referee_color and not args.globalize and SelfColor is not None)
+    referee_color_samples = deque(maxlen=10)
+    if referee_color_enabled:
+        referee_qos = QoSProfile(
+            depth=5,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        node.create_subscription(
+            SelfColor,
+            args.referee_color_topic,
+            lambda msg: referee_color_samples.append(int(msg.color)),
+            referee_qos,
+        )
     globalize = node.create_client(Empty, 'reinitialize_global_localization')
     nomotion = node.create_client(Empty, 'request_nomotion_update')
     amcl_state = node.create_client(GetState, 'amcl/get_state')
-    report = {'motion_authorized': False, 'globalization_requested': False, 'trace': []}
+
+    report = {
+        'motion_authorized': False,
+        'initialization_method': 'global_localization' if args.globalize else 'local_prior_pose',
+        'globalization_requested': False,
+        'initial_pose_seeded': False,
+        'gimbal_scan_enabled': gimbal_scan_enabled,
+        'gimbal_scan_frames_sent': 0,
+        'nomotion_interval_s': args.nomotion_interval,
+        'referee_color': {
+            'enabled': referee_color_enabled,
+            'topic': args.referee_color_topic,
+            'detected_code': COLOR_UNKNOWN,
+            'detected_name': COLOR_NAMES[COLOR_UNKNOWN],
+            'selected_team': 'fallback',
+        },
+        'trace': [],
+    }
+    if args.use_referee_color and not args.globalize and SelfColor is None:
+        report['referee_color']['warning'] = 'dji_referee_protocol.msg.SelfColor unavailable; using fallback pose'
+    if gimbal_scan_enabled:
+        report['gimbal_scan_config'] = {
+            'yaw_vel': args.gimbal_scan_yaw_vel,
+            'yaw_min': args.gimbal_yaw_min,
+            'yaw_max': args.gimbal_yaw_max,
+            'hz': args.gimbal_scan_hz,
+        }
+    elif args.gimbal_scan and GimbalCmd is None:
+        report['gimbal_scan_warning'] = 'pb_rm_interfaces.msg.GimbalCmd unavailable; skipping gimbal scan'
+    if not args.globalize:
+        report['initial_pose_prior'] = {
+            'x': args.initial_x,
+            'y': args.initial_y,
+            'yaw': args.initial_yaw,
+            'cov_x': args.cov_x,
+            'cov_y': args.cov_y,
+            'cov_yaw': args.cov_yaw,
+        }
     initialized_at = node.get_clock().now().nanoseconds * 1e-9
 
     def save(row):
@@ -115,45 +310,110 @@ def main():
                 raise ValueError(f'TF {parent}/{child} age {age:.3f} s')
 
     failed = False
+    converged_row = None
     try:
+        # Wait until map, fresh scan, odom TF, and active AMCL node are ready
+        deadline = time.monotonic() + 60
+        while True:
+            save(dict(time=time.time(), candidate_stable=False, reason='Waiting for AMCL inputs'))
+            rclpy.spin_once(node, timeout_sec=.1)
+            if time.monotonic() >= deadline:
+                raise RuntimeError('AMCL startup timed out')
+            if not maps or not scans or not amcl_state.service_is_ready():
+                continue
+            if args.globalize and not globalize.service_is_ready():
+                continue
+            now = node.get_clock().now().nanoseconds * 1e-9
+            scan = scans[-1]
+            if (maps[-1].header.frame_id != 'map' or 0 not in maps[-1].data or
+                not -.05 <= now - Time.from_msg(scan.header.stamp).nanoseconds * 1e-9 <= .75 or
+                not any(math.isfinite(r) and scan.range_min <= r <= scan.range_max for r in scan.ranges)):
+                continue
+            try:
+                fresh_transforms(False)
+                buffer.lookup_transform('base_footprint', scan.header.frame_id, Time.from_msg(scan.header.stamp))
+            except Exception:
+                continue
+            if response(amcl_state.call_async(GetState.Request())).current_state.id == State.PRIMARY_STATE_ACTIVE:
+                break
+
         if args.globalize:
-            deadline = time.monotonic() + 60
-            while True:
-                save(dict(time=time.time(), candidate_stable=False, reason='Waiting for AMCL inputs'))
-                rclpy.spin_once(node, timeout_sec=.1)
-                if time.monotonic() >= deadline:
-                    raise RuntimeError('AMCL startup timed out')
-                if not maps or not scans or not globalize.service_is_ready() or not amcl_state.service_is_ready():
-                    continue
-                now = node.get_clock().now().nanoseconds * 1e-9
-                scan = scans[-1]
-                if (maps[-1].header.frame_id != 'map' or 0 not in maps[-1].data or
-                    not -.05 <= now - Time.from_msg(scan.header.stamp).nanoseconds * 1e-9 <= .75 or
-                    not any(math.isfinite(r) and scan.range_min <= r <= scan.range_max for r in scan.ranges)):
-                    continue
-                try:
-                    fresh_transforms(False)
-                    buffer.lookup_transform('base_footprint', scan.header.frame_id, Time.from_msg(scan.header.stamp))
-                except Exception:
-                    continue
-                if response(amcl_state.call_async(GetState.Request())).current_state.id == State.PRIMARY_STATE_ACTIVE:
-                    break
             response(globalize.call_async(Empty.Request()))
             poses.clear()
             initialized_at = node.get_clock().now().nanoseconds * 1e-9
             report['globalization_requested'] = True
+        else:
+            # Resolve team color from referee topic (already subscribed during AMCL startup)
+            detected_color = COLOR_UNKNOWN
+            if referee_color_enabled:
+                color_wait_start = time.monotonic()
+                color_wait_until = color_wait_start + args.referee_color_timeout
+                while rclpy.ok():
+                    for code in reversed(referee_color_samples):
+                        if code in (COLOR_RED, COLOR_BLUE):
+                            detected_color = code
+                            break
+                    if detected_color in (COLOR_RED, COLOR_BLUE) or time.monotonic() >= color_wait_until:
+                        break
+                    rclpy.spin_once(node, timeout_sec=.05)
+                report['referee_color']['wait_s'] = round(time.monotonic() - color_wait_start, 3)
+
+            selected_team, (seed_x, seed_y, seed_yaw) = select_prior_pose(
+                detected_color,
+                (args.initial_x, args.initial_y, args.initial_yaw),
+                (args.red_initial_x, args.red_initial_y, args.red_initial_yaw),
+                (args.blue_initial_x, args.blue_initial_y, args.blue_initial_yaw),
+            )
+            report['referee_color']['detected_code'] = detected_color
+            report['referee_color']['detected_name'] = COLOR_NAMES.get(detected_color, 'unknown')
+            report['referee_color']['selected_team'] = selected_team
+            report['initial_pose_prior'] = {
+                'team': selected_team,
+                'x': seed_x,
+                'y': seed_y,
+                'yaw': seed_yaw,
+                'cov_x': args.cov_x,
+                'cov_y': args.cov_y,
+                'cov_yaw': args.cov_yaw,
+            }
+
+            # Wait briefly for AMCL subscriber on /initialpose, then seed local spawn prior
+            sub_wait_until = time.monotonic() + 3.0
+            while rclpy.ok() and initialpose_pub.get_subscription_count() == 0 and time.monotonic() < sub_wait_until:
+                rclpy.spin_once(node, timeout_sec=.05)
+            stamp = node.get_clock().now().to_msg()
+            prior_msg = build_initial_pose_msg(
+                stamp, seed_x, seed_y, seed_yaw,
+                args.cov_x, args.cov_y, args.cov_yaw,
+            )
+            poses.clear()
+            initialized_at = node.get_clock().now().nanoseconds * 1e-9
+            initialpose_pub.publish(prior_msg)
+            report['initial_pose_seeded'] = True
+
         end = time.monotonic() + args.seconds
-        next_sample, next_update, stable_since = 0., 0., None
+        next_sample, next_update, next_scan_pub, stable_since = 0., 0., 0., None
+        scan_period = 1.0 / args.gimbal_scan_hz
         pending_update = None
         while rclpy.ok() and time.monotonic() < end:
             rclpy.spin_once(node, timeout_sec=.05)
             steady_now = time.monotonic()
+            if gimbal_scan_pub is not None and steady_now >= next_scan_pub:
+                gimbal_scan_pub.publish(build_gimbal_scan_msg(
+                    node.get_clock().now().to_msg(),
+                    yaw_vel=args.gimbal_scan_yaw_vel,
+                    pitch_vel=0.0,
+                    yaw_min=args.gimbal_yaw_min,
+                    yaw_max=args.gimbal_yaw_max,
+                ))
+                report['gimbal_scan_frames_sent'] += 1
+                next_scan_pub = steady_now + scan_period
             if pending_update is not None and pending_update.done():
                 pending_update.result()
                 pending_update = None
             if pending_update is None and steady_now >= next_update and nomotion.service_is_ready():
                 pending_update = nomotion.call_async(Empty.Request())
-                next_update = steady_now + .5
+                next_update = steady_now + args.nomotion_interval
             if steady_now < next_sample:
                 continue
             next_sample = steady_now + .5
@@ -167,17 +427,37 @@ def main():
                 row.update(values)
                 fresh_transforms(True)
                 stable_since = (steady_now if stable_since is None else stable_since) if good else None
-                row['candidate_stable'] = stable_since is not None and steady_now - stable_since >= 3
+                row['candidate_stable'] = stable_since is not None and steady_now - stable_since >= args.stable_seconds
             except Exception as exc:
                 row['reason'] = str(exc)
                 stable_since = None
             report['trace'].append(row)
             save(row)
+            if row['candidate_stable']:
+                converged_row = dict(row)
+                break
     except (Exception, KeyboardInterrupt) as exc:
         failed = True
         report['error'] = str(exc) or 'Interrupted'
     finally:
-        save(dict(time=time.time(), candidate_stable=False, reason=report.get('error', 'Probe stopped')))
+        if gimbal_scan_pub is not None and report['gimbal_scan_frames_sent'] > 0:
+            try:
+                for _ in range(3):
+                    gimbal_scan_pub.publish(build_gimbal_scan_msg(
+                        node.get_clock().now().to_msg(),
+                        yaw_vel=0.0,
+                        pitch_vel=0.0,
+                        yaw_min=args.gimbal_yaw_min,
+                        yaw_max=args.gimbal_yaw_max,
+                    ))
+                    time.sleep(0.02)
+                report['gimbal_scan_halted'] = True
+            except Exception:
+                pass
+        if converged_row is not None and not failed:
+            save(converged_row)
+        else:
+            save(dict(time=time.time(), candidate_stable=False, reason=report.get('error', 'Localization not converged')))
         print(json.dumps({key: value for key, value in report.items() if key != 'trace'}))
         node.destroy_node()
         rclpy.try_shutdown()
