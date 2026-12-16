@@ -17,6 +17,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "rclcpp/create_timer.hpp"
 #include "tf2/utils.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
@@ -58,6 +59,13 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   cmd_vel_chassis_pub_ =
     this->create_publisher<geometry_msgs::msg::TwistStamped>(output_cmd_vel_topic_, 1);
 
+  if (declare_parameter<bool>("publish_navigation_heading", true)) {
+    heading_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("~/navigation_heading", 1);
+    heading_timer_ = rclcpp::create_timer(
+      this, get_clock(), rclcpp::Duration::from_seconds(0.01),
+      std::bind(&FakeVelTransform::publishHeading, this));
+  }
+
   cmd_spin_sub_ = this->create_subscription<example_interfaces::msg::Float32>(
     cmd_spin_topic_, 1, std::bind(&FakeVelTransform::cmdSpinCallback, this, std::placeholders::_1));
   cmd_vel_sub_ = this->create_subscription<geometry_msgs::msg::Twist>(
@@ -83,6 +91,7 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
   if (
     msg->child_frame_id != robot_base_frame_ || !std::isfinite(norm) ||
     std::abs(norm - 1.0) > 0.01 || age < -0.05 || age > max_odom_age_) {
+    heading_.reset();
     odom_ready_ = false;
     return;
   }
@@ -93,6 +102,22 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
   odom_stamp_ = stamp;
   odom_ready_ = true;
   publishTransform();
+
+  if (heading_pub_) {
+    const auto & p = msg->pose.pose.position;
+    if (
+      msg->header.frame_id.empty() || !std::isfinite(p.x) || !std::isfinite(p.y) ||
+      !std::isfinite(p.z)) {
+      heading_.reset();
+      return;
+    }
+    if (preview_.header.frame_id != msg->header.frame_id) {
+      heading_.reset();
+    }
+    preview_.header.frame_id = msg->header.frame_id;
+    preview_.pose.position = p;
+    heading_.observe(now().nanoseconds(), stamp.nanoseconds(), current_robot_base_angle_);
+  }
 }
 
 void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
@@ -102,15 +127,35 @@ void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr
     odom_ready_ && age >= -0.05 && age <= max_odom_age_ && std::isfinite(msg->linear.x) &&
     std::isfinite(msg->linear.y) && std::isfinite(msg->angular.z)) {
     // The fake frame follows the odometry axes; rotate each new command into the gimbal frame.
-    cmd_vel_chassis_pub_->publish(transformVelocity(msg, current_robot_base_angle_));
+    const auto output = transformVelocity(msg, current_robot_base_angle_);
+    cmd_vel_chassis_pub_->publish(output);
+    if (heading_pub_) {
+      heading_.command(
+        rclcpp::Time(output.header.stamp).nanoseconds(), msg->linear.x, msg->linear.y);
+    }
     return;
   }
+  heading_.reset();
   geometry_msgs::msg::TwistStamped stop;
   stop.header.stamp = now();
   stop.header.frame_id = robot_base_frame_;
   cmd_vel_chassis_pub_->publish(stop);
   RCLCPP_WARN_THROTTLE(
     get_logger(), *get_clock(), 2000, "Waiting for fresh odometry and finite velocity input");
+}
+
+void FakeVelTransform::publishHeading()
+{
+  const auto stamp = now();
+  double yaw;
+  if (!heading_.sample(stamp.nanoseconds(), yaw)) {
+    return;
+  }
+  preview_.header.stamp = stamp;
+  tf2::Quaternion q;
+  q.setRPY(0., 0., yaw);
+  preview_.pose.orientation = tf2::toMsg(q);
+  heading_pub_->publish(preview_);
 }
 
 void FakeVelTransform::publishTransform()
