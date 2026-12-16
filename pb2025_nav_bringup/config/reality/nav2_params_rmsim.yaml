@@ -166,7 +166,7 @@ fake_vel_transform:
     output_cmd_vel_topic: "cmd_vel"
     cmd_spin_topic: "cmd_spin"
     init_spin_speed: 0.0
-    max_odom_age: 0.25
+    max_odom_age: 0.5
     publish_navigation_heading: true
     translation_scale: -1.0
 
@@ -402,29 +402,29 @@ controller_server:
       plugin: "pb_omni_pid_pursuit_controller::PredictivePursuit"
       # Odometry linear velocity is in this physical child frame.
       velocity_frame: "gimbal_yaw"
-      transform_tolerance: 0.1
+      transform_tolerance: 0.3
       v_linear_max: 4.5
       linear_acceleration: 4.3
       tracking_deceleration: 4.5
       linear_jerk: 16.0
       path_lateral_acceleration: 5.5
-      footprint_radius: 0.382
-      collision_reaction_time: 0.5297348484848485
+      footprint_radius: 0.32
+      collision_reaction_time: 0.05
 
 local_costmap:
   local_costmap:
     ros__parameters:
       use_sim_time: False
-      update_frequency: 15.0
+      update_frequency: 12.0
       publish_frequency: 5.0
       global_frame: odom
       robot_base_frame: gimbal_yaw_fake
       rolling_window: true
-      # Retain the full latency, braking sweep and footprint at match speed.
-      width: 24
-      height: 24
+      # 12x12m balances full braking sweep with real NUC CPU budget.
+      width: 12
+      height: 12
       resolution: 0.05
-      robot_radius: 0.382
+      robot_radius: 0.32
       plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer"]
       intensity_voxel_layer:
         plugin: pb_nav2_costmap_2d::IntensityVoxelLayer
@@ -433,7 +433,7 @@ local_costmap:
         footprint_clearing_enabled: true
         publish_voxel_map: false
         combination_method: 1
-        mark_threshold: 0
+        mark_threshold: 1
         origin_z: 0.0
         unknown_threshold: 5
         z_resolution: 0.05
@@ -452,7 +452,7 @@ local_costmap:
           min_obstacle_height: 0.0
           max_obstacle_height: 2.0
           obstacle_max_range: 8.0
-          obstacle_min_range: 0.2
+          obstacle_min_range: 0.42
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
@@ -470,10 +470,10 @@ global_costmap:
       publish_frequency: 2.0
       global_frame: map
       robot_base_frame: gimbal_yaw_fake
-      robot_radius: 0.382
+      robot_radius: 0.32
       resolution: 0.05
       track_unknown_space: true
-      plugins: ["static_layer", "intensity_voxel_layer", "confirmed_near_layer", "inflation_layer"]
+      plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer"]
       intensity_voxel_layer:
         plugin: pb_nav2_costmap_2d::IntensityVoxelLayer
         enabled: true
@@ -481,7 +481,7 @@ global_costmap:
         footprint_clearing_enabled: true
         publish_voxel_map: false
         combination_method: 1
-        mark_threshold: 0
+        mark_threshold: 1
         origin_z: 0.0
         unknown_threshold: 5
         z_resolution: 0.05
@@ -500,7 +500,7 @@ global_costmap:
           min_obstacle_height: 0.0
           max_obstacle_height: 2.0
           obstacle_max_range: 10.0
-          obstacle_min_range: 0.2
+          obstacle_min_range: 0.42
       confirmed_near_layer:
         plugin: pb_nav2_costmap_2d::IntensityVoxelLayer
         enabled: true
@@ -513,7 +513,7 @@ global_costmap:
         origin_z: 0.0
         z_resolution: 0.05
         z_voxels: 16
-        mark_threshold: 0
+        mark_threshold: 1
         min_obstacle_height: 0.0
         max_obstacle_height: 2.0
         min_obstacle_intensity: 0.1

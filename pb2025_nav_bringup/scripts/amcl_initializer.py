@@ -476,6 +476,29 @@ def main():
                             f'score={solved_est.score:.3f} flip180_margin={solved_est.flip180_margin:.3f} '
                             f'in {solved_est.solve_ms:.1f} ms ({consensus.attempts} scans)'
                         )
+                    elif (consensus.last_estimate is not None and
+                          consensus.last_estimate.score >= 0.68 and
+                          consensus.last_estimate.flip180_margin >= 0.10):
+                        est = consensus.last_estimate
+                        seed_x, seed_y, seed_yaw = est.x, est.y, est.yaw
+                        seed_cov_x, seed_cov_y, seed_cov_yaw = 0.16, 0.16, 0.10
+                        report['correlative_2d'] = {
+                            'accepted': True,
+                            'x': est.x,
+                            'y': est.y,
+                            'yaw': est.yaw,
+                            'score': est.score,
+                            'peak_margin': est.peak_margin,
+                            'flip180_margin': est.flip180_margin,
+                            'valid_beams': est.valid_beams,
+                            'solve_ms': est.solve_ms,
+                            'attempts': consensus.attempts,
+                            'reason': f'high_score_soft_seed:{est.reason}',
+                        }
+                        node.get_logger().info(
+                            f'correlative_2d soft-seeded ({seed_x:.2f}, {seed_y:.2f}, {math.degrees(seed_yaw):.1f} deg) '
+                            f'score={est.score:.3f} flip180_margin={est.flip180_margin:.3f} ({est.reason})'
+                        )
                     else:
                         last_reason = consensus.last_estimate.reason if consensus.last_estimate else 'no_scan'
                         report['correlative_2d'] = {
