@@ -30,6 +30,7 @@ from rclpy.action import ActionClient
 from rclpy.action.graph import get_action_names_and_types
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from lifecycle_msgs.srv import ChangeState
+from rcl_interfaces.srv import GetParameters
 from nav2_msgs.action import ComputePathToPose, FollowPath, BackUp
 from nav_msgs.msg import OccupancyGrid, Odometry
 from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
@@ -81,6 +82,7 @@ def main():
             "local_costmap",
             "controller_server",
             "behavior_server",
+            "velocity_smoother",
         )
     }
     for key in ("global_costmap", "local_costmap"):
@@ -92,6 +94,16 @@ def main():
                 cm[layer][src]["topic"] = (
                     ns + "/" + cm[layer][src]["topic"].split("/")[-1]
                 )
+    ctrl = cfg["controller_server"]["ros__parameters"]
+    goal_tol = ctrl["general_goal_checker"]["xy_goal_tolerance"]
+    cap = ctrl["FollowPath"]["v_linear_max"]
+    if not stock:
+        check(cap == 4.5 and goal_tol == 0.08, "RMSim match limits changed")
+        check(ctrl["controller_frequency"] == 32.0, "controller frequency")
+        check(
+            cfg["velocity_smoother"]["ros__parameters"]["smoothing_frequency"] == 40.0,
+            "smoothing frequency",
+        )
     param.write_text(yaml.safe_dump(cfg))
     rclpy.init()
     node = rclpy.create_node("fixture", namespace=ns)
@@ -102,11 +114,12 @@ def main():
     od = node.create_publisher(Odometry, "odom_data", 10)
     data = OccupancyGrid()
     data.header.frame_id = "map"
-    data.info.width = data.info.height = 160
+    # The long straight needs free space beyond both the goal and the brake sweep.
+    data.info.width, data.info.height = 640, 160
     data.info.resolution = 0.05
     data.info.origin.position.x = data.info.origin.position.y = -4.0
     data.info.origin.orientation.w = 1.0
-    data.data = [0] * 25600
+    data.data = [0] * (data.info.width * data.info.height)
     data.header.stamp = node.get_clock().now().to_msg()
     pub.publish(data)
     state = Odometry()
@@ -127,11 +140,13 @@ def main():
         msgs.append(msg)
     # Optional kinematic fixture, integrated entirely in this process.
     moving = False
+    smoothed = []
+    node.create_subscription(Twist, "smoothed", smoothed.append, 100)
 
     def tick():
         now = node.get_clock().now().to_msg()
-        if moving and outputs["controller_server"]:
-            cmd = outputs["controller_server"][-1]
+        if moving and smoothed:
+            cmd = smoothed[-1]
             pose = msgs[1].transform.translation
             pose.x += cmd.linear.x * 0.02
             pose.y += cmd.linear.y * 0.02
@@ -170,6 +185,8 @@ def main():
     def transition(name, target):
         client = node.create_client(ChangeState, "/" + name + "/change_state")
         spin(client.service_is_ready, 8.0, name + " service unavailable")
+        # Humble DDS discovery may see the request reader before the response writer.
+        pause(0.2)
         req = ChangeState.Request()
         req.transition.id = target
         check(
@@ -263,6 +280,69 @@ def main():
                     "unexpected velocity subscriber",
                 )
             print("ACTIVE", key, library, flush=True)
+        if not stock:
+            # Run the normal Humble smoother with an isolated input and output.
+            exe = (
+                Path(get_package_prefix("nav2_velocity_smoother"))
+                / "lib/nav2_velocity_smoother/velocity_smoother"
+            )
+            args = [
+                str(exe),
+                "--ros-args",
+                "--params-file",
+                str(param),
+                "-r",
+                "cmd_vel:=" + ns + "/sink_controller_server",
+                "-r",
+                "cmd_vel_smoothed:=" + ns + "/smoothed",
+                "-r",
+                "odometry:=" + ns + "/odom_data",
+            ]
+            with (out / "velocity_smoother.log").open("w") as log:
+                proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
+            children.append(("velocity_smoother", proc))
+            transition("velocity_smoother", 1)
+            transition("velocity_smoother", 3)
+            check(
+                not node.get_publishers_info_by_topic("/cmd_vel_smoothed"),
+                "unisolated smoother",
+            )
+            check(
+                all(
+                    i.node_name == "fixture"
+                    for i in node.get_subscriptions_info_by_topic(ns + "/smoothed")
+                ),
+                "unexpected subscriber",
+            )
+            for key, fields in {
+                "controller_server": {
+                    "FollowPath.v_linear_max": 4.5,
+                    "controller_frequency": 32.0,
+                    "FollowPath.linear_acceleration": 4.3,
+                    "FollowPath.tracking_deceleration": 4.5,
+                    "FollowPath.linear_jerk": 16.0,
+                    "FollowPath.path_lateral_acceleration": 5.5,
+                },
+                "velocity_smoother": {
+                    "max_velocity": [4.5, 4.5, math.pi / 2],
+                    "min_velocity": [-4.5, -4.5, -math.pi / 2],
+                    "smoothing_frequency": 40.0,
+                },
+            }.items():
+                cli = node.create_client(GetParameters, "/" + key + "/get_parameters")
+                spin(cli.service_is_ready, 3.0, key + " parameters unavailable")
+                pause(0.2)
+                values = wait(
+                    cli.call_async(GetParameters.Request(names=list(fields)))
+                ).values
+                for (name, expected), raw in zip(fields.items(), values):
+                    actual = (
+                        list(raw.double_array_value)
+                        if isinstance(expected, list)
+                        else raw.double_value
+                    )
+                    check(actual == expected, f"{name}: {actual}, expected {expected}")
+                print("ACTIVE PARAMETERS", key, fields, flush=True)
         pause(1.0)
         goal = ComputePathToPose.Goal()
         goal.planner_id = "GridBased"
@@ -291,7 +371,7 @@ def main():
         )
         pause(0.25)
         check(
-            all(math.hypot(v.linear.x, v.linear.y) <= 1.000001 for v in sent),
+            all(math.hypot(v.linear.x, v.linear.y) <= cap + 1e-6 for v in sent),
             "speed cap",
         )
         stop(h)
@@ -302,36 +382,63 @@ def main():
             max(v.linear.x for v in sent),
             flush=True,
         )
-        # Verify one complete goal with synthetic planar integration. Do not
-        # conflate this with motor feedback, wheel slip or localization tests.
-        sent.clear()
-        follow.path.header.stamp = node.get_clock().now().to_msg()
-        moving = True
-        travel = wait(ctl.send_goal_async(follow))
-        check(travel.accepted, "closed-loop test rejected")
-        finish = wait(travel.get_result_async(), 9.0)
-        moving = False
-        pose = msgs[1].transform.translation
-        miss = math.hypot(pose.x - 1.5, pose.y)
-        check(
-            finish.status == 4 and miss <= 0.25,
-            "synthetic endpoint " + str((finish.status, miss)),
-        )
-        check(
-            all(math.hypot(v.linear.x, v.linear.y) <= 1.00001 for v in sent),
-            "loop speed cap",
-        )
-        print(
-            "SIMULATED endpoint_error_m",
-            round(miss, 4),
-            "samples",
-            len(sent),
-            flush=True,
-        )
-        pose.x = pose.y = 0.0
-        state.pose.pose.position.x = state.pose.pose.position.y = 0.0
-        state.twist.twist.linear.x = state.twist.twist.linear.y = 0.0
-        pause(0.6)
+        # Exercise the complete Nav2 output path without any hardware. The fixture
+        # integrates the smoothed commands, not the controller's raw samples.
+        for distance in [1.5, 20.0]:
+            pause(0.6)
+            goal.goal.pose.position.x = distance
+            ph = wait(planner.send_goal_async(goal))
+            check(ph.accepted, "plan rejected")
+            planned = wait(ph.get_result_async())
+            check(planned.status == 4, "planning failed")
+            follow.path = planned.result.path
+            sent.clear()
+            smoothed.clear()
+            follow.path.header.stamp = node.get_clock().now().to_msg()
+            moving = True
+            travel = wait(ctl.send_goal_async(follow))
+            check(travel.accepted, "closed-loop test rejected")
+            finish = wait(travel.get_result_async(), 18.0)
+            pose = msgs[1].transform.translation
+            miss = math.hypot(pose.x - distance, pose.y)
+            pause(0.4)
+            moving = False
+            after_stop = math.hypot(pose.x - distance, pose.y)
+            check(sent and smoothed, "missing velocity samples")
+            raw_peak = max(math.hypot(v.linear.x, v.linear.y) for v in sent)
+            speeds = [math.hypot(v.linear.x, v.linear.y) for v in smoothed]
+            print(
+                "SIMULATED",
+                distance,
+                "status",
+                finish.status,
+                "endpoint_error_m",
+                round(miss, 4),
+                "after_stop_m",
+                round(after_stop, 4),
+                "raw_peak",
+                round(raw_peak, 4),
+                "smoothed_peak",
+                round(max(speeds), 4),
+                "cruise_samples",
+                sum(v >= 0.99 * cap for v in speeds),
+                flush=True,
+            )
+            check(
+                finish.status == 4 and miss <= goal_tol and after_stop <= goal_tol,
+                "synthetic endpoint error",
+            )
+            check(max(raw_peak, max(speeds)) <= cap + 1e-6, "loop speed cap")
+            check(speeds[-1] < 1e-5, "smoother did not stop")
+            if distance >= 20.0:
+                check(
+                    sum(v >= 0.99 * cap for v in speeds) >= 8,
+                    "insufficient cruise samples",
+                )
+            pose.x = pose.y = 0.0
+            state.pose.pose.position.x = state.pose.pose.position.y = 0.0
+            state.twist.twist.linear.x = state.twist.twist.linear.y = 0.0
+            pause(0.6)
         back = BackUp.Goal()
         back.target.x = -0.4
         back.speed = 0.2
@@ -403,9 +510,9 @@ def main():
         print("NEAR duplicate ignored, confirmed, expired", flush=True)
 
         def map_test(label, cells, dest, expect=True):
-            data.data = [0] * 25600
+            data.data = [0] * (data.info.width * data.info.height)
             for x, y in cells:
-                data.data[160 * y + x] = 100
+                data.data[data.info.width * y + x] = 100
             data.header.stamp = node.get_clock().now().to_msg()
             pub.publish(data)
             pause(1.1)
@@ -423,7 +530,10 @@ def main():
             for pose in p:
                 x = int((pose.pose.position.x + 4) / 0.05)
                 y = int((pose.pose.position.y + 4) / 0.05)
-                check(data.data[160 * y + x] < 100, label + " path in obstacle")
+                check(
+                    data.data[data.info.width * y + x] < 100,
+                    label + " path in obstacle",
+                )
             print(
                 label, "samples", len(p), "endpoint shift", round(shift, 3), flush=True
             )
@@ -432,7 +542,7 @@ def main():
         shift = map_test("BLOCKED_GOAL", [(110, 80)], 1.5)
         check(0.32 < shift <= 0.501, "goal not adjusted")
         check(map_test("CLEARED_GOAL", [], 1.5) < 0.01, "did not recover original goal")
-        narrow = [(x, y) for x in range(160) for y in [71, 88]]
+        narrow = [(x, y) for x in range(data.info.width) for y in [71, 88]]
         check(map_test("NARROW", narrow, 2.1) < 0.01, "narrow path endpoint")
         map_test(
             "SEALED", [(x, y) for x in range(99, 116) for y in range(160)], 2.1, False
