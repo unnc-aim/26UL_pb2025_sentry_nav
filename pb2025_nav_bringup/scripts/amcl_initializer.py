@@ -505,8 +505,8 @@ def main():
             sub_wait_until = time.monotonic() + 3.0
             while rclpy.ok() and initialpose_pub.get_subscription_count() == 0 and time.monotonic() < sub_wait_until:
                 rclpy.spin_once(node, timeout_sec=.05)
-            # Use latest scan stamp (matching TF time) to avoid AMCL future-extrapolation drop
-            stamp = scans[-1].header.stamp if scans else node.get_clock().now().to_msg()
+            # Use zero stamp (latest available TF) so AMCL never drops /initialpose due to TF lag
+            stamp = Time().to_msg()
             prior_msg = build_initial_pose_msg(
                 stamp, seed_x, seed_y, seed_yaw,
                 seed_cov_x, seed_cov_y, seed_cov_yaw,
