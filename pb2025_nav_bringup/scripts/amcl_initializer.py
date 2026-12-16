@@ -5,7 +5,18 @@ from collections import deque
 import json
 import math
 from pathlib import Path
+import sys
 import time
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from starting_zone_localizer import (
+    ColdStartConsensus,
+    OccupancyGridMap,
+    StartingZoneSpec,
+    create_starting_zone_localizer,
+)
 
 import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped
@@ -177,6 +188,19 @@ def main():
                         help='Gimbal yaw scan upper bound in rad (default 3.14)')
     parser.add_argument('--gimbal-scan-hz', type=float, default=10.0,
                         help='Publish rate in Hz for /gimbal_scan_cmd (>2 Hz required for Hub 0.5s watchdog)')
+    parser.add_argument('--localizer-backend', type=str, default='correlative_2d',
+                        choices=['correlative_2d', 'gaussian_prior'],
+                        help='Cold-start localization backend: correlative_2d (RMSim default) or gaussian_prior')
+    parser.add_argument('--starting-zones-file', type=str, default='',
+                        help='Optional starting-zones.json polygon file (same schema as RMSim)')
+    parser.add_argument('--zone-half-x', type=float, default=1.5,
+                        help='Half-size X (m) of box starting zone around spawn pose when no JSON file is set')
+    parser.add_argument('--zone-half-y', type=float, default=1.5,
+                        help='Half-size Y (m) of box starting zone around spawn pose when no JSON file is set')
+    parser.add_argument('--correlative-timeout', type=float, default=8.0,
+                        help='Max seconds to wait for correlative_2d multi-frame consensus before fallback')
+    parser.add_argument('--correlative-frames', type=int, default=3,
+                        help='Consecutive consistent scans required for correlative_2d consensus')
     parser.add_argument(
         '--output', type=Path,
         default=Path(get_logging_directory()) / 'global_localization.json')
@@ -377,14 +401,114 @@ def main():
                 'cov_yaw': args.cov_yaw,
             }
 
-            # Wait briefly for AMCL subscriber on /initialpose, then seed local spawn prior
+            seed_cov_x, seed_cov_y, seed_cov_yaw = args.cov_x, args.cov_y, args.cov_yaw
+            if args.localizer_backend == 'correlative_2d':
+                try:
+                    grid_map = OccupancyGridMap.from_ros_msg(maps[-1])
+                    if args.starting_zones_file:
+                        zone_side = selected_team if selected_team in ('red', 'blue') else 'red'
+                        zone = StartingZoneSpec.from_json_file(args.starting_zones_file, zone_side)
+                    else:
+                        hx = max(0.5, float(args.zone_half_x))
+                        hy = max(0.5, float(args.zone_half_y))
+                        zone = StartingZoneSpec(
+                            map_id='runtime_box',
+                            side=selected_team,
+                            outer_m=(
+                                (seed_x - hx, seed_y - hy),
+                                (seed_x + hx, seed_y - hy),
+                                (seed_x + hx, seed_y + hy),
+                                (seed_x - hx, seed_y + hy),
+                            ),
+                            footprint_radius_m=0.30,
+                        )
+                    localizer = create_starting_zone_localizer('correlative_2d', grid_map, zone)
+                    consensus = ColdStartConsensus(localizer, required_frames=max(1, args.correlative_frames))
+                    corr_deadline = time.monotonic() + max(1.0, args.correlative_timeout)
+                    last_scan_stamp = None
+                    solved_est = None
+                    next_corr_scan_pub = 0.0
+                    corr_scan_period = 1.0 / args.gimbal_scan_hz
+                    while rclpy.ok() and time.monotonic() < corr_deadline:
+                        rclpy.spin_once(node, timeout_sec=.05)
+                        steady_now = time.monotonic()
+                        if gimbal_scan_pub is not None and steady_now >= next_corr_scan_pub:
+                            gimbal_scan_pub.publish(build_gimbal_scan_msg(
+                                node.get_clock().now().to_msg(),
+                                yaw_vel=args.gimbal_scan_yaw_vel,
+                                pitch_vel=0.0,
+                                yaw_min=args.gimbal_yaw_min,
+                                yaw_max=args.gimbal_yaw_max,
+                            ))
+                            report['gimbal_scan_frames_sent'] += 1
+                            next_corr_scan_pub = steady_now + corr_scan_period
+                        if not scans:
+                            continue
+                        sc = scans[-1]
+                        sc_stamp = (sc.header.stamp.sec, sc.header.stamp.nanosec)
+                        if sc_stamp == last_scan_stamp:
+                            continue
+                        last_scan_stamp = sc_stamp
+                        ready, est = consensus.observe_scan(
+                            sc.ranges, sc.angle_min, sc.angle_increment, sc.range_min, sc.range_max
+                        )
+                        if ready:
+                            solved_est = est
+                            break
+                    if solved_est is not None:
+                        seed_x, seed_y, seed_yaw = solved_est.x, solved_est.y, solved_est.yaw
+                        seed_cov_x, seed_cov_y, seed_cov_yaw = 0.04, 0.04, 0.05
+                        report['correlative_2d'] = {
+                            'accepted': True,
+                            'x': solved_est.x,
+                            'y': solved_est.y,
+                            'yaw': solved_est.yaw,
+                            'score': solved_est.score,
+                            'peak_margin': solved_est.peak_margin,
+                            'flip180_margin': solved_est.flip180_margin,
+                            'valid_beams': solved_est.valid_beams,
+                            'solve_ms': solved_est.solve_ms,
+                            'attempts': consensus.attempts,
+                            'reason': solved_est.reason,
+                        }
+                        node.get_logger().info(
+                            f'correlative_2d solved ({seed_x:.2f}, {seed_y:.2f}, {math.degrees(seed_yaw):.1f} deg) '
+                            f'score={solved_est.score:.3f} flip180_margin={solved_est.flip180_margin:.3f} '
+                            f'in {solved_est.solve_ms:.1f} ms ({consensus.attempts} scans)'
+                        )
+                    else:
+                        last_reason = consensus.last_estimate.reason if consensus.last_estimate else 'no_scan'
+                        report['correlative_2d'] = {
+                            'accepted': False,
+                            'attempts': consensus.attempts,
+                            'reason': f'fallback_gaussian_prior:{last_reason}',
+                        }
+                        node.get_logger().warn(
+                            f'correlative_2d did not reach consensus ({last_reason}); falling back to Gaussian prior'
+                        )
+                except Exception as exc:
+                    report['correlative_2d'] = {'accepted': False, 'reason': f'error_fallback:{exc}'}
+                    node.get_logger().warn(f'correlative_2d init error ({exc}); falling back to Gaussian prior')
+
+            report['initial_pose_prior'] = {
+                'team': selected_team,
+                'backend': args.localizer_backend,
+                'x': seed_x,
+                'y': seed_y,
+                'yaw': seed_yaw,
+                'cov_x': seed_cov_x,
+                'cov_y': seed_cov_y,
+                'cov_yaw': seed_cov_yaw,
+            }
+
+            # Wait briefly for AMCL subscriber on /initialpose, then seed resolved pose
             sub_wait_until = time.monotonic() + 3.0
             while rclpy.ok() and initialpose_pub.get_subscription_count() == 0 and time.monotonic() < sub_wait_until:
                 rclpy.spin_once(node, timeout_sec=.05)
             stamp = node.get_clock().now().to_msg()
             prior_msg = build_initial_pose_msg(
                 stamp, seed_x, seed_y, seed_yaw,
-                args.cov_x, args.cov_y, args.cov_yaw,
+                seed_cov_x, seed_cov_y, seed_cov_yaw,
             )
             poses.clear()
             initialized_at = node.get_clock().now().nanoseconds * 1e-9

@@ -78,6 +78,10 @@ def generate_launch_description():
     init_gimbal_scan_yaw_vel = LaunchConfiguration("init_gimbal_scan_yaw_vel")
     init_nomotion_interval = LaunchConfiguration("init_nomotion_interval")
     init_timeout_seconds = LaunchConfiguration("init_timeout_seconds")
+    localizer_backend = LaunchConfiguration("localizer_backend")
+    starting_zones_file = LaunchConfiguration("starting_zones_file")
+    zone_half_x = LaunchConfiguration("zone_half_x")
+    zone_half_y = LaunchConfiguration("zone_half_y")
 
     default_log_dir = os.path.abspath(
         os.path.join(
@@ -306,6 +310,30 @@ def generate_launch_description():
         description="Maximum wait time (s) for AMCL initialization convergence",
     )
 
+    declare_localizer_backend_cmd = DeclareLaunchArgument(
+        "localizer_backend",
+        default_value="correlative_2d",
+        description="Cold-start localization backend: correlative_2d (RMSim deterministic) or gaussian_prior",
+    )
+
+    declare_starting_zones_file_cmd = DeclareLaunchArgument(
+        "starting_zones_file",
+        default_value="",
+        description="Optional RMSim-format starting-zones.json polygon file",
+    )
+
+    declare_zone_half_x_cmd = DeclareLaunchArgument(
+        "zone_half_x",
+        default_value="1.5",
+        description="Half-width X (m) of box starting zone around spawn pose when no JSON file is provided",
+    )
+
+    declare_zone_half_y_cmd = DeclareLaunchArgument(
+        "zone_half_y",
+        default_value="1.5",
+        description="Half-height Y (m) of box starting zone around spawn pose when no JSON file is provided",
+    )
+
     ros_log_dir_envvar = SetEnvironmentVariable("ROS_LOG_DIR", log_dir)
     log_info_action = LogInfo(msg=["[NAV] ROS logs will be saved to: ", log_dir])
 
@@ -426,6 +454,14 @@ def generate_launch_description():
                     init_nomotion_interval,
                     "--seconds",
                     init_timeout_seconds,
+                    "--localizer-backend",
+                    localizer_backend,
+                    "--starting-zones-file",
+                    starting_zones_file,
+                    "--zone-half-x",
+                    zone_half_x,
+                    "--zone-half-y",
+                    zone_half_y,
                     "--output",
                     PathJoinSubstitution([log_dir, "localization.json"]),
                 ],
@@ -504,6 +540,10 @@ def generate_launch_description():
     ld.add_action(declare_init_gimbal_scan_yaw_vel_cmd)
     ld.add_action(declare_init_nomotion_interval_cmd)
     ld.add_action(declare_init_timeout_seconds_cmd)
+    ld.add_action(declare_localizer_backend_cmd)
+    ld.add_action(declare_starting_zones_file_cmd)
+    ld.add_action(declare_zone_half_x_cmd)
+    ld.add_action(declare_zone_half_y_cmd)
     ld.add_action(ros_log_dir_envvar)
     ld.add_action(log_info_action)
 
