@@ -157,9 +157,9 @@ def main():
                         help='Interval in seconds between request_nomotion_update calls (default 0.15)')
     parser.add_argument('--globalize', action='store_true',
                         help='Opt-in full-map global localization instead of local spawn-pose seeding')
-    parser.add_argument('--initial-x', type=float, default=0.78)
-    parser.add_argument('--initial-y', type=float, default=-3.34)
-    parser.add_argument('--initial-yaw', type=float, default=0.0)
+    parser.add_argument('--initial-x', type=float, default=-0.83)
+    parser.add_argument('--initial-y', type=float, default=-1.69)
+    parser.add_argument('--initial-yaw', type=float, default=-1.35)
     parser.add_argument('--use-referee-color', type=_parse_bool, default=False,
                         help='Select red/blue spawn prior from /referee/parsed/common/self_color (True/False)')
     parser.add_argument('--referee-color-topic', type=str, default='/referee/parsed/common/self_color',
@@ -169,9 +169,9 @@ def main():
     parser.add_argument('--red-initial-x', type=float, default=0.25)
     parser.add_argument('--red-initial-y', type=float, default=0.87)
     parser.add_argument('--red-initial-yaw', type=float, default=0.0)
-    parser.add_argument('--blue-initial-x', type=float, default=0.78)
-    parser.add_argument('--blue-initial-y', type=float, default=-3.34)
-    parser.add_argument('--blue-initial-yaw', type=float, default=0.0)
+    parser.add_argument('--blue-initial-x', type=float, default=-0.83)
+    parser.add_argument('--blue-initial-y', type=float, default=-1.69)
+    parser.add_argument('--blue-initial-yaw', type=float, default=-1.35)
     parser.add_argument('--cov-x', type=float, default=0.25,
                         help='Initial X variance in m^2 (default 0.25 -> std 0.5m)')
     parser.add_argument('--cov-y', type=float, default=0.25,

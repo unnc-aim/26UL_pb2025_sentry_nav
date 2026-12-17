@@ -204,20 +204,20 @@ def generate_launch_description():
 
     declare_initial_pose_x_cmd = DeclareLaunchArgument(
         "initial_pose_x",
-        default_value="0.78",
-        description="Robot initial x position in the map frame",
+        default_value="-0.83",
+        description="Robot initial x position in the map frame (field_20261217 blue spawn)",
     )
 
     declare_initial_pose_y_cmd = DeclareLaunchArgument(
         "initial_pose_y",
-        default_value="-3.34",
-        description="Robot initial y position in the map frame",
+        default_value="-1.69",
+        description="Robot initial y position in the map frame (field_20261217 blue spawn)",
     )
 
     declare_initial_pose_yaw_cmd = DeclareLaunchArgument(
         "initial_pose_yaw",
-        default_value="0.0",
-        description="Robot initial yaw in the map frame",
+        default_value="-1.35",
+        description="Robot initial yaw in the map frame (field_20261217 blue spawn)",
     )
 
     declare_use_referee_color_cmd = DeclareLaunchArgument(
@@ -252,20 +252,20 @@ def generate_launch_description():
 
     declare_blue_initial_pose_x_cmd = DeclareLaunchArgument(
         "blue_initial_pose_x",
-        default_value="0.78",
-        description="Blue team spawn X in map frame (update for official competition field)",
+        default_value="-0.83",
+        description="Blue team spawn X in map frame (field_20261217 blue spawn)",
     )
 
     declare_blue_initial_pose_y_cmd = DeclareLaunchArgument(
         "blue_initial_pose_y",
-        default_value="-3.34",
-        description="Blue team spawn Y in map frame (update for official competition field)",
+        default_value="-1.69",
+        description="Blue team spawn Y in map frame (field_20261217 blue spawn)",
     )
 
     declare_blue_initial_pose_yaw_cmd = DeclareLaunchArgument(
         "blue_initial_pose_yaw",
-        default_value="0.0",
-        description="Blue team spawn yaw in map frame",
+        default_value="-1.35",
+        description="Blue team spawn yaw in map frame (field_20261217 blue spawn)",
     )
 
     declare_initial_pose_cov_x_cmd = DeclareLaunchArgument(
