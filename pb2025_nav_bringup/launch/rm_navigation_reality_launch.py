@@ -55,6 +55,8 @@ def generate_launch_description():
     params_file = LaunchConfiguration("params_file")
     autostart = LaunchConfiguration("autostart")
     use_composition = LaunchConfiguration("use_composition")
+    use_collision_guard = LaunchConfiguration("use_collision_guard")
+    collision_guard_params_file = LaunchConfiguration("collision_guard_params_file")
     use_respawn = LaunchConfiguration("use_respawn")
     rviz_config_file = LaunchConfiguration("rviz_config_file")
     use_robot_state_pub = LaunchConfiguration("use_robot_state_pub")
@@ -166,6 +168,20 @@ def generate_launch_description():
         "autostart",
         default_value="true",
         description="Automatically startup the nav2 stack",
+    )
+
+    declare_use_collision_guard_cmd = DeclareLaunchArgument(
+        "use_collision_guard",
+        default_value="False",
+        description="Enable safety_scan + collision_monitor + BrakingGuard",
+    )
+
+    declare_collision_guard_params_file_cmd = DeclareLaunchArgument(
+        "collision_guard_params_file",
+        default_value=os.path.join(
+            bringup_dir, "config", "reality", "collision_guard.yaml"
+        ),
+        description="Parameter overlay for collision guard chain",
     )
 
     declare_use_composition_cmd = DeclareLaunchArgument(
@@ -288,7 +304,7 @@ def generate_launch_description():
 
     declare_init_gimbal_scan_cmd = DeclareLaunchArgument(
         "init_gimbal_scan",
-        default_value="True",
+        default_value="False",
         description="Slowly rotate yaw gimbal via /gimbal_scan_cmd during AMCL initialization (effective in autonomous/nav mode)",
     )
 
@@ -392,6 +408,8 @@ def generate_launch_description():
             "params_file": params_file,
             "autostart": autostart,
             "use_composition": use_composition,
+            "use_collision_guard": use_collision_guard,
+            "collision_guard_params_file": collision_guard_params_file,
             "use_respawn": use_respawn,
             "initial_pose_x": initial_pose_x,
             "initial_pose_y": initial_pose_y,
@@ -517,6 +535,8 @@ def generate_launch_description():
     ld.add_action(declare_params_file_cmd)
     ld.add_action(declare_autostart_cmd)
     ld.add_action(declare_use_composition_cmd)
+    ld.add_action(declare_use_collision_guard_cmd)
+    ld.add_action(declare_collision_guard_params_file_cmd)
     ld.add_action(declare_rviz_config_file_cmd)
     ld.add_action(declare_use_robot_state_pub_cmd)
     ld.add_action(declare_use_rviz_cmd)

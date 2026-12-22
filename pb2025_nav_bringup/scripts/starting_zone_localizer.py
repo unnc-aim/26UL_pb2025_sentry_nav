@@ -653,9 +653,19 @@ class ColdStartConsensus:
         angle_increment: float,
         range_min: float,
         range_max: float,
+        *,
+        odom_yaw: float | None = None,
     ) -> tuple[bool, ColdStartEstimate]:
         self.attempts += 1
         est = self.localizer.estimate_scan(ranges, angle_min, angle_increment, range_min, range_max)
+        # Only compare scan headings after removing the measured base rotation.
+        # XY remains in map coordinates so translation still trips the spread gate.
+        from dataclasses import replace
+        if odom_yaw is not None:
+            if not math.isfinite(odom_yaw):
+                self.reset()
+                raise ValueError("Invalid odometry yaw")
+            est = replace(est, yaw=wrap_angle(est.yaw - odom_yaw))
         self.last_estimate = est
         if not est.accepted:
             self.accepted_history.clear()
@@ -696,6 +706,8 @@ class ColdStartConsensus:
             solve_ms=est.solve_ms,
             reason=f"consensus_{len(self.accepted_history)}/{self.required_frames}",
         )
+        if odom_yaw is not None:
+            fused = replace(fused, yaw=wrap_angle(fused.yaw + odom_yaw))
         return True, fused
 
 

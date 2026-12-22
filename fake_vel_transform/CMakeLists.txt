@@ -41,6 +41,11 @@ if(BUILD_TESTING)
   ament_add_gtest(test_navigation_heading test/test_navigation_heading.cpp)
   target_include_directories(test_navigation_heading PRIVATE include)
 
+  enable_testing()
+  add_executable(test_braking_guard test/test_braking_guard.cpp)
+  target_include_directories(test_braking_guard PRIVATE include)
+  add_test(NAME braking_guard COMMAND test_braking_guard)
+
   set(ament_cmake_clang_format_CLANG_FORMAT_VERSION 21)
   set(ament_cmake_clang_format_CONFIG_FILE "${CMAKE_SOURCE_DIR}/.clang-format")
   set(ament_cmake_clang_tidy_CONFIG_FILE "${CMAKE_SOURCE_DIR}/.clang-tidy")

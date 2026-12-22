@@ -54,6 +54,30 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
       "Velocity parameters must be finite; max_odom_age must be positive");
   }
 
+  if (declare_parameter<bool>("guard.enabled", false)) {
+    GuardConfig cfg;
+    cfg.radius = declare_parameter<double>("guard.radius", cfg.radius);
+    cfg.margin = declare_parameter<double>("guard.margin", cfg.margin);
+    cfg.braking = declare_parameter<double>("guard.braking", cfg.braking);
+    cfg.reaction = declare_parameter<double>("guard.reaction", cfg.reaction);
+    cfg.visibility = declare_parameter<double>("guard.visibility", cfg.visibility);
+    cfg.max_age = declare_parameter<double>("guard.max_age", cfg.max_age);
+    cfg.release_scans = declare_parameter<int>("guard.release_scans", cfg.release_scans);
+    if (std::abs(translation_scale_) != 1.0 || input_cmd_vel_topic_ != "cmd_vel_monitored") {
+      throw std::invalid_argument(
+        "Guard requires monitored Twist input and unit translation scale");
+    }
+    guard_ = std::make_unique<BrakingGuard>(cfg);
+    guard_timeout_ = cfg.max_age;
+    scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
+      "safety_scan", rclcpp::SensorDataQoS().keep_last(1),
+      std::bind(&FakeVelTransform::scanCallback, this, std::placeholders::_1));
+    guard_timer_ = create_wall_timer(
+      std::chrono::milliseconds(20), std::bind(&FakeVelTransform::watchInputs, this));
+    RCLCPP_INFO(
+      get_logger(), "Braking guard enabled, ceiling %.3f m/s", guard_->limit(cfg.visibility));
+  }
+
   tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
   cmd_vel_chassis_pub_ =
@@ -69,7 +93,7 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   cmd_spin_sub_ = this->create_subscription<example_interfaces::msg::Float32>(
     cmd_spin_topic_, 1, std::bind(&FakeVelTransform::cmdSpinCallback, this, std::placeholders::_1));
   cmd_vel_sub_ = this->create_subscription<geometry_msgs::msg::Twist>(
-    input_cmd_vel_topic_, 10,
+    input_cmd_vel_topic_, guard_ ? 1 : 10,
     std::bind(&FakeVelTransform::cmdVelCallback, this, std::placeholders::_1));
 
   odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
@@ -93,12 +117,40 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
     std::abs(norm - 1.0) > 0.01 || age < -0.05 || age > max_odom_age_) {
     heading_.reset();
     odom_ready_ = false;
+    if (guard_) {
+      guard_->invalidate();
+    }
     return;
   }
   if (odom_ready_ && stamp < odom_stamp_) {
+    if (guard_) {
+      guard_->invalidate();
+    }
     return;
   }
   current_robot_base_angle_ = tf2::getYaw(q);
+  if (guard_) {
+    const auto & v = msg->twist.twist.linear;
+    const double c = std::cos(current_robot_base_angle_);
+    const double s = std::sin(current_robot_base_angle_);
+    velocity_ = {c * v.x - s * v.y, s * v.x + c * v.y};
+    if (msg->header.frame_id != "odom" || !std::isfinite(velocity_.speed())) {
+      heading_.reset();
+      odom_ready_ = false;
+      guard_->invalidate();
+      return;
+    }
+    if (age < 0.0 || age > guard_timeout_) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "Braking guard rejected odometry age=%.3fs (limit=%.3fs)", age, guard_timeout_);
+      heading_.reset();
+      guard_->invalidate();
+      odom_ready_ = false;
+      return;
+    }
+    guard_->observeOdometry(velocity_, stamp.nanoseconds());
+  }
   odom_stamp_ = stamp;
   odom_ready_ = true;
   publishTransform();
@@ -120,28 +172,111 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
   }
 }
 
-void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
+void FakeVelTransform::scanCallback(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg)
 {
-  const double age = (now() - odom_stamp_).seconds();
+  obstacle_points_.clear();
+  scan_stamp_ = msg->header.stamp;
   if (
-    odom_ready_ && age >= -0.05 && age <= max_odom_age_ && std::isfinite(msg->linear.x) &&
-    std::isfinite(msg->linear.y) && std::isfinite(msg->angular.z)) {
-    // The fake frame follows the odometry axes; rotate each new command into the gimbal frame.
-    const auto output = transformVelocity(msg, current_robot_base_angle_);
-    cmd_vel_chassis_pub_->publish(output);
-    if (heading_pub_) {
-      heading_.command(
-        rclcpp::Time(output.header.stamp).nanoseconds(), msg->linear.x, msg->linear.y);
-    }
+    msg->header.frame_id != fake_robot_base_frame_ || !std::isfinite(msg->angle_min) ||
+    !std::isfinite(msg->angle_increment) ||
+    !(msg->angle_increment > 0.0 && msg->angle_increment < 0.02) ||
+    std::abs(msg->angle_increment * msg->ranges.size() - 2.0 * M_PI) > 0.02 ||
+    !guard_->coversRange(msg->range_min, msg->range_max)) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "Braking guard rejected safety_scan: frame=%s (want %s) n=%zu inc=%.5f r=[%.2f,%.2f]",
+      msg->header.frame_id.c_str(), fake_robot_base_frame_.c_str(), msg->ranges.size(),
+      msg->angle_increment, msg->range_min, msg->range_max);
+    guard_->invalidate();
     return;
   }
+  for (size_t i = 0; i < msg->ranges.size(); ++i) {
+    const double r = msg->ranges[i];
+    if (!std::isfinite(r) || r < msg->range_min || r > msg->range_max) {
+      continue;
+    }
+    const double a = msg->angle_min + i * static_cast<double>(msg->angle_increment);
+    obstacle_points_.push_back({r * std::cos(a), r * std::sin(a)});
+  }
+}
+
+void FakeVelTransform::publishStop()
+{
   heading_.reset();
   geometry_msgs::msg::TwistStamped stop;
   stop.header.stamp = now();
   stop.header.frame_id = robot_base_frame_;
   cmd_vel_chassis_pub_->publish(stop);
-  RCLCPP_WARN_THROTTLE(
-    get_logger(), *get_clock(), 2000, "Waiting for fresh odometry and finite velocity input");
+  moving_ = false;
+}
+
+void FakeVelTransform::watchInputs()
+{
+  if (!moving_) {
+    return;
+  }
+  const auto stamp = now();
+  const double scan_age = (stamp - scan_stamp_).seconds();
+  const double odom_age = (stamp - odom_stamp_).seconds();
+  const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - last_command_;
+  if (
+    !odom_ready_ || obstacle_points_.empty() || elapsed.count() > guard_timeout_ || scan_age < 0 ||
+    scan_age > guard_timeout_ || odom_age < 0 || odom_age > guard_timeout_) {
+    guard_->invalidate();
+    publishStop();
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Guard input timed out");
+  }
+}
+
+void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
+{
+  const auto stamp = now();
+  const double age = (stamp - odom_stamp_).seconds();
+  if (
+    !odom_ready_ || age < -0.05 || age > max_odom_age_ || !std::isfinite(msg->linear.x) ||
+    !std::isfinite(msg->linear.y) || !std::isfinite(msg->angular.z)) {
+    if (guard_) {
+      guard_->invalidate();
+    }
+    publishStop();
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000, "Waiting for fresh odometry and finite velocity input");
+    return;
+  }
+
+  double scale = 1.0;
+  if (guard_) {
+    last_command_ = std::chrono::steady_clock::now();
+    scale = guard_->scale(
+      {msg->linear.x, msg->linear.y}, velocity_, obstacle_points_, scan_stamp_.nanoseconds(),
+      (stamp - scan_stamp_).seconds(), age);
+    // Never add the independent spin request back to a monitor stop.
+    const bool nonzero_req =
+      (std::hypot(msg->linear.x, msg->linear.y) > 1e-4 || std::abs(msg->angular.z) > 1e-4);
+    if (scale <= 0.0 || !nonzero_req) {
+      if (scale <= 0.0 && nonzero_req) {
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 1000,
+          "Braking guard holding stop: reason=%s held=%d stationary=%d clear=%d speed=%.3f "
+          "req=(%.2f,%.2f) pts=%zu scan_age=%.3f odom_age=%.3f",
+          guard_->lastRejectReason(), guard_->isHeld() ? 1 : 0, guard_->isStationary() ? 1 : 0,
+          guard_->clearScans(), velocity_.speed(), msg->linear.x, msg->linear.y,
+          obstacle_points_.size(), (stamp - scan_stamp_).seconds(), age);
+      }
+      publishStop();
+      return;
+    }
+    moving_ = true;
+  }
+  auto output = transformVelocity(msg, current_robot_base_angle_);
+  output.twist.linear.x *= scale;
+  output.twist.linear.y *= scale;
+  cmd_vel_chassis_pub_->publish(output);
+  if (heading_pub_) {
+    heading_.command(
+      rclcpp::Time(output.header.stamp).nanoseconds(),
+      msg->linear.x * scale, msg->linear.y * scale);
+  }
 }
 
 void FakeVelTransform::publishHeading()
