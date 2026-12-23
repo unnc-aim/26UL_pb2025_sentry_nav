@@ -14,6 +14,7 @@
 
 #include "fake_vel_transform/fake_vel_transform.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -38,6 +39,12 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   this->declare_parameter<float>("init_spin_speed", 0.0);
   this->declare_parameter<double>("translation_scale", 1.0);
   max_odom_age_ = this->declare_parameter<double>("max_odom_age", 0.5);
+  yaw_prediction_horizon_ = this->declare_parameter<double>("yaw_prediction_horizon", 0.0);
+  if (
+    !std::isfinite(yaw_prediction_horizon_) || yaw_prediction_horizon_ < 0.0 ||
+    yaw_prediction_horizon_ > max_odom_age_) {
+    throw std::invalid_argument("Invalid yaw prediction horizon");
+  }
 
   this->get_parameter("robot_base_frame", robot_base_frame_);
   this->get_parameter("fake_robot_base_frame", fake_robot_base_frame_);
@@ -93,11 +100,11 @@ FakeVelTransform::FakeVelTransform(const rclcpp::NodeOptions & options)
   cmd_spin_sub_ = this->create_subscription<example_interfaces::msg::Float32>(
     cmd_spin_topic_, 1, std::bind(&FakeVelTransform::cmdSpinCallback, this, std::placeholders::_1));
   cmd_vel_sub_ = this->create_subscription<geometry_msgs::msg::Twist>(
-    input_cmd_vel_topic_, guard_ ? 1 : 10,
+    input_cmd_vel_topic_, 1,
     std::bind(&FakeVelTransform::cmdVelCallback, this, std::placeholders::_1));
 
   odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
-    odom_topic_, rclcpp::SensorDataQoS(),
+    odom_topic_, rclcpp::SensorDataQoS().keep_last(1),
     std::bind(&FakeVelTransform::odometryCallback, this, std::placeholders::_1));
 }
 
@@ -113,6 +120,9 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
   const auto stamp = rclcpp::Time(msg->header.stamp);
   const double age = (now() - stamp).seconds();
   if (
+    stamp.nanoseconds() <= 0 ||
+    (yaw_prediction_horizon_ > 0.0 &&
+      (msg->header.frame_id != "odom" || !std::isfinite(msg->twist.twist.angular.z))) ||
     msg->child_frame_id != robot_base_frame_ || !std::isfinite(norm) ||
     std::abs(norm - 1.0) > 0.01 || age < -0.05 || age > max_odom_age_) {
     heading_.reset();
@@ -129,6 +139,7 @@ void FakeVelTransform::odometryCallback(const nav_msgs::msg::Odometry::ConstShar
     return;
   }
   current_robot_base_angle_ = tf2::getYaw(q);
+  measured_yaw_rate_ = msg->twist.twist.angular.z;
   if (guard_) {
     const auto & v = msg->twist.twist.linear;
     const double c = std::cos(current_robot_base_angle_);
@@ -268,7 +279,12 @@ void FakeVelTransform::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr
     }
     moving_ = true;
   }
-  auto output = transformVelocity(msg, current_robot_base_angle_);
+  const double delta = yaw_prediction_horizon_ > 0.0
+    ? measured_yaw_rate_ * std::min(yaw_prediction_horizon_, std::max(0.0, age))
+    : 0.0;
+  // Bound the correction even for a finite but implausible rate (0.45 rad in 150 ms).
+  auto output = transformVelocity(
+    msg, static_cast<float>(current_robot_base_angle_ + std::clamp(delta, -0.45, 0.45)));
   output.twist.linear.x *= scale;
   output.twist.linear.y *= scale;
   cmd_vel_chassis_pub_->publish(output);

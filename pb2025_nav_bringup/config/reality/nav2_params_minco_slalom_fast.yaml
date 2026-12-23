@@ -1,0 +1,904 @@
+livox_ros_driver2:
+  ros__parameters:
+    xfer_format: 4
+    multi_topic: 0
+    data_src: 0
+    publish_freq: 20.0
+    output_data_type: 0
+    frame_id: front_mid360
+    user_config_path: "$(find-pkg-share pb2025_nav_bringup)/config/reality/mid360_user_config.json"
+    cmdline_input_bd_code: livox0000000001
+    lvx_file_path: ''
+point_lio:
+  ros__parameters:
+    use_imu_as_input: false
+    prop_at_freq_of_imu: true
+    check_satu: true
+    init_map_size: 10
+    point_filter_num: 8
+    space_down_sample: true
+    filter_size_surf: 0.2
+    filter_size_map: 0.2
+    ivox_nearby_type: 18
+    runtime_pos_log_enable: false
+    common:
+      lid_topic: livox/lidar
+      imu_topic: livox/imu
+      con_frame: false
+      con_frame_num: 1
+      cut_frame: false
+      cut_frame_time_interval: 0.05
+      time_diff_lidar_to_imu: 0.0
+    prior_pcd:
+      enable: false
+      init_pose:
+      - 0.0
+      - 0.0
+      - 0.0
+    preprocess:
+      lidar_type: 1
+      scan_line: 4
+      timestamp_unit: 3
+      blind: 0.5
+    mapping:
+      imu_en: true
+      extrinsic_est_en: false
+      imu_time_inte: 0.005
+      lidar_time_inte: 0.1
+      satu_acc: 4.0
+      satu_gyro: 35.0
+      acc_norm: 1.0
+      lidar_meas_cov: 0.01
+      acc_cov_output: 500.0
+      gyr_cov_output: 1000.0
+      b_acc_cov: 0.0001
+      b_gyr_cov: 0.0001
+      imu_meas_acc_cov: 0.1
+      imu_meas_omg_cov: 0.1
+      gyr_cov_input: 0.1
+      acc_cov_input: 0.1
+      plane_thr: 0.1
+      match_s: 81.0
+      ivox_grid_resolution: 0.5
+      gravity:
+      - -0.017
+      - 0.709
+      - -0.696
+      gravity_init:
+      - -0.017
+      - 0.709
+      - -0.696
+      extrinsic_T:
+      - -0.011
+      - -0.02329
+      - 0.04412
+      extrinsic_R:
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+    odometry:
+      publish_odometry_without_downsample: false
+    publish:
+      path_en: false
+      scan_publish_en: true
+      scan_bodyframe_pub_en: false
+      tf_send_en: false
+    pcd_save:
+      pcd_save_en: false
+      interval: -1
+loam_interface:
+  ros__parameters:
+    use_sim_time: false
+    state_estimation_topic: aft_mapped_to_init
+    registered_scan_topic: cloud_registered
+    odom_frame: odom
+    base_frame: base_footprint
+    lidar_frame: front_mid360
+sensor_scan_generation:
+  ros__parameters:
+    use_sim_time: false
+    lidar_frame: front_mid360
+    base_frame: base_footprint
+    robot_base_frame: gimbal_yaw
+terrain_analysis:
+  ros__parameters:
+    scanVoxelSize: 0.05
+    decayTime: 0.3
+    noDecayDis: 0.0
+    clearingDis: 0.0
+    useSorting: true
+    quantileZ: 0.2
+    considerDrop: false
+    limitGroundLift: false
+    maxGroundLift: 0.3
+    clearDyObs: true
+    minDyObsDis: 0.3
+    minDyObsAngle: 0.0
+    minDyObsRelZ: -0.3
+    absDyObsRelZThre: 0.2
+    minDyObsVFOV: -28.0
+    maxDyObsVFOV: 33.0
+    minDyObsPointNum: 2
+    noDataObstacle: false
+    noDataBlockSkipNum: 0
+    minBlockPointNum: 10
+    vehicleHeight: 0.5
+    voxelPointUpdateThre: 100
+    voxelTimeUpdateThre: 1.0
+    minRelZ: -1.5
+    maxRelZ: 0.5
+    disRatioZ: 0.2
+terrain_analysis_ext:
+  ros__parameters:
+    scanVoxelSize: 0.1
+    decayTime: 0.2
+    noDecayDis: 0.0
+    clearingDis: 20.0
+    useSorting: true
+    quantileZ: 0.2
+    vehicleHeight: 1.0
+    voxelPointUpdateThre: 100
+    voxelTimeUpdateThre: 2.0
+    lowerBoundZ: -1.5
+    upperBoundZ: 0.5
+    disRatioZ: 0.2
+    checkTerrainConn: false
+    terrainUnderVehicle: -0.75
+    terrainConnThre: 0.5
+    ceilingFilteringThre: 2.0
+    localTerrainMapRadius: 4.0
+fake_vel_transform:
+  ros__parameters:
+    use_sim_time: false
+    odom_topic: odometry
+    robot_base_frame: gimbal_yaw
+    fake_robot_base_frame: gimbal_yaw_fake
+    input_cmd_vel_topic: cmd_vel_nav2_result
+    output_cmd_vel_topic: cmd_vel
+    cmd_spin_topic: cmd_spin
+    init_spin_speed: 0.0
+    max_odom_age: 0.25
+    yaw_prediction_horizon: 0.15
+    publish_navigation_heading: true
+    translation_scale: -1.0
+amcl:
+  ros__parameters:
+    base_frame_id: base_footprint
+    odom_frame_id: odom
+    global_frame_id: map
+    scan_topic: obstacle_scan
+    robot_model_type: nav2_amcl::OmniMotionModel
+    set_initial_pose: true
+    initial_pose:
+      x: 0.78
+      y: -3.34
+      z: 0.0
+      yaw: 0.0
+    min_particles: 2000
+    max_particles: 15000
+    max_beams: 100
+    laser_model_type: likelihood_field
+    laser_max_range: 10.0
+    laser_min_range: 0.3
+    laser_likelihood_max_dist: 2.0
+    z_hit: 0.95
+    z_rand: 0.05
+    sigma_hit: 0.15
+    alpha1: 0.03
+    alpha2: 0.03
+    alpha3: 0.03
+    alpha4: 0.03
+    alpha5: 0.03
+    update_min_a: 0.08
+    update_min_d: 0.05
+    resample_interval: 1
+    transform_tolerance: 0.3
+    recovery_alpha_fast: 0.0
+    recovery_alpha_slow: 0.0
+    save_pose_rate: -1.0
+    use_sim_time: false
+    tf_broadcast: true
+    always_reset_initial_pose: false
+small_gicp_relocalization:
+  ros__parameters:
+    use_sim_time: false
+    num_threads: 4
+    num_neighbors: 20
+    global_leaf_size: 0.1
+    registered_leaf_size: 0.05
+    max_dist_sq: 3.0
+    map_frame: map
+    odom_frame: odom
+    base_frame: base_footprint
+    robot_base_frame: gimbal_yaw
+    lidar_frame: front_mid360
+    init_pose:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+pointcloud_to_laserscan:
+  ros__parameters:
+    use_sim_time: false
+    target_frame: base_footprint
+    min_height: -0.5
+    max_height: 6.0
+    min_intensity: 0.1
+    max_intensity: 2.0
+    angle_min: -3.1415926
+    angle_max: 3.1415926
+    angle_increment: 0.00872665
+    scan_time: 0.05
+    range_min: 0.3
+    range_max: 10.0
+    use_inf: true
+slam_toolbox:
+  ros__parameters:
+    solver_plugin: solver_plugins::CeresSolver
+    ceres_linear_solver: SPARSE_NORMAL_CHOLESKY
+    ceres_preconditioner: SCHUR_JACOBI
+    ceres_trust_strategy: LEVENBERG_MARQUARDT
+    ceres_dogleg_type: TRADITIONAL_DOGLEG
+    ceres_loss_function: None
+    odom_frame: odom
+    map_frame: map
+    base_frame: base_footprint
+    scan_topic: obstacle_scan
+    use_map_saver: true
+    mode: mapping
+    debug_logging: false
+    throttle_scans: 2
+    scan_queue_size: 10
+    transform_publish_period: 0.0
+    map_update_interval: 1.0
+    resolution: 0.05
+    min_laser_range: 0.3
+    max_laser_range: 10.0
+    minimum_time_interval: 0.2
+    transform_timeout: 0.2
+    tf_buffer_duration: 30.0
+    stack_size_to_use: 40000000
+    enable_interactive_mode: true
+    use_scan_matching: false
+    use_scan_barycenter: true
+    minimum_travel_distance: 0.25
+    minimum_travel_heading: 0.25
+    scan_buffer_size: 10
+    scan_buffer_maximum_scan_distance: 10.0
+    link_match_minimum_response_fine: 0.1
+    link_scan_maximum_distance: 1.5
+    loop_search_maximum_distance: 3.0
+    do_loop_closing: false
+    loop_match_minimum_chain_size: 10
+    loop_match_maximum_variance_coarse: 3.0
+    loop_match_minimum_response_coarse: 0.35
+    loop_match_minimum_response_fine: 0.45
+    correlation_search_space_dimension: 0.5
+    correlation_search_space_resolution: 0.01
+    correlation_search_space_smear_deviation: 0.1
+    loop_search_space_dimension: 8.0
+    loop_search_space_resolution: 0.05
+    loop_search_space_smear_deviation: 0.03
+    distance_variance_penalty: 5.5
+    angle_variance_penalty: 5.0
+    fine_search_angle_offset: 0.00349
+    coarse_search_angle_offset: 0.349
+    coarse_angle_resolution: 0.0349
+    minimum_angle_penalty: 0.9
+    minimum_distance_penalty: 0.5
+    use_response_expansion: true
+bt_navigator:
+  ros__parameters:
+    use_sim_time: false
+    global_frame: map
+    robot_base_frame: gimbal_yaw_fake
+    odom_topic: odometry
+    bt_loop_duration: 10
+    default_server_timeout: 100
+    wait_for_service_timeout: 1000
+    default_nav_to_pose_bt_xml: "$(find-pkg-share pb2025_nav_bringup)/behavior_trees/navigate_to_pose_w_replanning_and_recovery.xml"
+    default_nav_through_poses_bt_xml: "$(find-pkg-share pb2025_nav_bringup)/behavior_trees/navigate_through_poses_w_replanning_and_recovery.xml"
+    plugin_lib_names:
+    - nav2_compute_path_to_pose_action_bt_node
+    - nav2_compute_path_through_poses_action_bt_node
+    - nav2_smooth_path_action_bt_node
+    - nav2_follow_path_action_bt_node
+    - nav2_spin_action_bt_node
+    - nav2_wait_action_bt_node
+    - nav2_assisted_teleop_action_bt_node
+    - nav2_back_up_action_bt_node
+    - nav2_drive_on_heading_bt_node
+    - nav2_clear_costmap_service_bt_node
+    - nav2_is_stuck_condition_bt_node
+    - nav2_goal_reached_condition_bt_node
+    - nav2_goal_updated_condition_bt_node
+    - nav2_globally_updated_goal_condition_bt_node
+    - nav2_is_path_valid_condition_bt_node
+    - nav2_initial_pose_received_condition_bt_node
+    - nav2_reinitialize_global_localization_service_bt_node
+    - nav2_rate_controller_bt_node
+    - nav2_distance_controller_bt_node
+    - nav2_speed_controller_bt_node
+    - nav2_truncate_path_action_bt_node
+    - nav2_truncate_path_local_action_bt_node
+    - nav2_goal_updater_node_bt_node
+    - nav2_recovery_node_bt_node
+    - nav2_pipeline_sequence_bt_node
+    - nav2_round_robin_node_bt_node
+    - nav2_transform_available_condition_bt_node
+    - nav2_time_expired_condition_bt_node
+    - nav2_path_expiring_timer_condition
+    - nav2_distance_traveled_condition_bt_node
+    - nav2_single_trigger_bt_node
+    - nav2_goal_updated_controller_bt_node
+    - nav2_is_battery_low_condition_bt_node
+    - nav2_navigate_through_poses_action_bt_node
+    - nav2_navigate_to_pose_action_bt_node
+    - nav2_remove_passed_goals_action_bt_node
+    - nav2_planner_selector_bt_node
+    - nav2_controller_selector_bt_node
+    - nav2_goal_checker_selector_bt_node
+    - nav2_controller_cancel_bt_node
+    - nav2_path_longer_on_approach_bt_node
+    - nav2_wait_cancel_bt_node
+    - nav2_spin_cancel_bt_node
+    - nav2_back_up_cancel_bt_node
+    - nav2_assisted_teleop_cancel_bt_node
+    - nav2_drive_on_heading_cancel_bt_node
+    - nav2_is_battery_charging_condition_bt_node
+controller_server:
+  ros__parameters:
+    use_sim_time: false
+    odom_topic: odometry
+    controller_frequency: 50.0
+    min_x_velocity_threshold: 0.001
+    min_y_velocity_threshold: 0.001
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 0.3
+    progress_checker_plugins:
+    - progress_checker
+    goal_checker_plugins:
+    - general_goal_checker
+    controller_plugins:
+    - FollowPath
+    progress_checker:
+      plugin: nav2_controller::SimpleProgressChecker
+      required_movement_radius: 0.4
+      movement_time_allowance: 6.0
+    general_goal_checker:
+      stateful: false
+      plugin: nav2_controller::StoppedGoalChecker
+      xy_goal_tolerance: 0.08
+      yaw_goal_tolerance: 6.28
+      trans_stopped_velocity: 0.25
+      rot_stopped_velocity: 10.0
+    FollowPath:
+      plugin: minco_controller::MincoMpcController
+      dt: 0.05
+      lookahead_time: 0.5
+      path_aligned_tracking: true
+      use_small_gyro_mode: true
+      fixed_wz: 0.0
+      deadzone_speed_threshold: 0.04
+      control_delay_compensation: 0.08
+      output_delay: 0.0
+      use_sweep_guard: true
+      sweep_footprint_radius: 0.32
+      sweep_braking: 5.8
+      sweep_reaction_time: 0.06
+      sweep_lateral_accel: 5.8
+      sweep_jerk: 20.0
+      Q:
+      - 6.0
+      - 6.0
+      - 1.0
+      R:
+      - 0.5
+      - 0.5
+      - 1.0
+      vx_min: -3.4
+      vx_max: 3.4
+      vy_min: -3.4
+      vy_max: 3.4
+      omega_min: -5.0
+      omega_max: 5.0
+      use_acc_constraints: true
+      ax_min: -6.0
+      ax_max: 6.0
+      ay_min: -6.0
+      ay_max: 6.0
+      alpha_min: -5.0
+      alpha_max: 5.0
+      lidar_offset_x: 0.0
+      lidar_offset_y: 0.0
+      lidar_roll_offset: 0.0
+      odom_frame: odom
+      map_frame: map
+      odom_topic: "/odometry"
+      performance:
+        enable: false
+        print_enable: false
+        detailed_csv_enable: false
+        odom_sub_debug_enable: false
+        mpc_csv_path: "/tmp/mpc_perf_detailed.csv"
+        print_period_sec: 1.0
+        csv_flush_every_n: 30
+        run_id: ''
+        scenario: ''
+        variant: ''
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      use_sim_time: false
+      update_frequency: 12.0
+      publish_frequency: 5.0
+      global_frame: odom
+      robot_base_frame: gimbal_yaw_fake
+      rolling_window: true
+      width: 12
+      height: 12
+      resolution: 0.05
+      robot_radius: 0.32
+      plugins:
+      - static_layer
+      - intensity_voxel_layer
+      - inflation_layer
+      intensity_voxel_layer:
+        plugin: pb_nav2_costmap_2d::IntensityVoxelLayer
+        enabled: true
+        track_unknown_space: true
+        footprint_clearing_enabled: true
+        publish_voxel_map: false
+        combination_method: 1
+        mark_threshold: 1
+        origin_z: 0.0
+        unknown_threshold: 5
+        z_resolution: 0.05
+        z_voxels: 16
+        min_obstacle_height: 0.0
+        max_obstacle_height: 2.0
+        min_obstacle_intensity: 0.1
+        max_obstacle_intensity: 2.0
+        observation_sources: terrain_map
+        terrain_map:
+          data_type: PointCloud2
+          topic: "<robot_namespace>/terrain_map"
+          sensor_frame: front_mid360
+          min_obstacle_height: 0.0
+          max_obstacle_height: 2.0
+          obstacle_max_range: 8.0
+          obstacle_min_range: 0.42
+      static_layer:
+        plugin: nav2_costmap_2d::StaticLayer
+        map_subscribe_transient_local: true
+      inflation_layer:
+        plugin: nav2_costmap_2d::InflationLayer
+        cost_scaling_factor: 1.6
+        inflation_radius: 0.6
+      always_send_full_costmap: false
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      use_sim_time: false
+      update_frequency: 5.0
+      publish_frequency: 2.0
+      global_frame: map
+      robot_base_frame: gimbal_yaw_fake
+      robot_radius: 0.32
+      resolution: 0.05
+      track_unknown_space: true
+      plugins:
+      - static_layer
+      - intensity_voxel_layer
+      - inflation_layer
+      intensity_voxel_layer:
+        plugin: pb_nav2_costmap_2d::IntensityVoxelLayer
+        enabled: true
+        track_unknown_space: true
+        footprint_clearing_enabled: true
+        publish_voxel_map: false
+        combination_method: 1
+        mark_threshold: 1
+        origin_z: 0.0
+        unknown_threshold: 5
+        z_resolution: 0.05
+        z_voxels: 16
+        min_obstacle_height: 0.0
+        max_obstacle_height: 2.0
+        min_obstacle_intensity: 0.1
+        max_obstacle_intensity: 2.0
+        observation_sources: terrain_map_ext
+        terrain_map_ext:
+          data_type: PointCloud2
+          topic: "<robot_namespace>/terrain_map_ext"
+          sensor_frame: front_mid360
+          min_obstacle_height: 0.0
+          max_obstacle_height: 2.0
+          obstacle_max_range: 10.0
+          obstacle_min_range: 0.42
+      confirmed_near_layer:
+        plugin: pb_nav2_costmap_2d::IntensityVoxelLayer
+        enabled: true
+        track_unknown_space: false
+        footprint_clearing_enabled: false
+        combination_method: 1
+        publish_voxel_map: false
+        confirmation_age_s: 0.4
+        confirmation_radius_m: 0.1
+        origin_z: 0.0
+        z_resolution: 0.05
+        z_voxels: 16
+        mark_threshold: 1
+        min_obstacle_height: 0.0
+        max_obstacle_height: 2.0
+        min_obstacle_intensity: 0.1
+        max_obstacle_intensity: 2.0
+        observation_sources: near
+        near:
+          topic: "<robot_namespace>/terrain_map"
+          data_type: PointCloud2
+          sensor_frame: front_mid360
+          obstacle_max_range: 1.25
+          obstacle_min_range: 0.2
+          min_obstacle_height: 0.0
+          max_obstacle_height: 2.0
+      static_layer:
+        plugin: nav2_costmap_2d::StaticLayer
+        map_subscribe_transient_local: true
+      inflation_layer:
+        plugin: nav2_costmap_2d::InflationLayer
+        cost_scaling_factor: 1.6
+        inflation_radius: 0.55
+      always_send_full_costmap: false
+map_server:
+  ros__parameters:
+    yaml_filename: ''
+map_saver:
+  ros__parameters:
+    use_sim_time: false
+    save_map_timeout: 5.0
+    free_thresh_default: 0.25
+    occupied_thresh_default: 0.65
+    map_subscribe_transient_local: true
+planner_server:
+  ros__parameters:
+    use_sim_time: false
+    expected_planner_frequency: 20.0
+    planner_plugins:
+    - GridBased
+    GridBased:
+      plugin: minco_planner/MincoPlanner
+      planner_mode: PRIORMAP
+      frames:
+        map_frame: map
+        rog_frame: odom
+      priormap:
+        use_nav2_global_search: true
+        clip_seed_by_rog_boundary: true
+        rog_boundary_margin: 0.2
+        rog_boundary_sample_step: 0.1
+      exploration:
+        boundary_margin: 0.2
+        boundary_sample_step: 0.1
+        unknown_as_occupied: true
+        prefer_goal_direction: true
+      tolerance: 0.4
+      use_smac: true
+      allow_unknown: false
+      odom_topic: "/odometry"
+      lidar_offset_x: 0.0
+      lidar_offset_y: 0.0
+      performance:
+        enable: false
+        print_enable: false
+        detailed_csv_enable: false
+        odom_sub_debug_enable: false
+        minco_csv_path: "/tmp/minco_perf_detailed.csv"
+        print_period_sec: 1.0
+        csv_flush_every_n: 30
+        run_id: ''
+        scenario: ''
+        variant: ''
+      rog_map:
+        frame_id: odom
+        resolution: 0.1
+        inflation_resolution: 0.1
+        map_size:
+        - 12.0
+        - 12.0
+        - 2.0
+        fix_map_origin:
+        - 0.0
+        - 0.0
+        - 0.0
+        map_sliding:
+          enable: true
+          threshold: 0.2
+          center_offset_enable: false
+          center_offset:
+          - 0.0
+          - 0.0
+          - 0.0
+        ros_callback:
+          enable: true
+          cloud_topic: "/registered_scan"
+          odom_topic: "/lidar_odometry"
+          odom_timeout: 2.0
+          update_period_ms: 25
+        cloud_filter:
+          enable: false
+          z_offset: -1.0
+          position_frame: map
+          filter_mode: transform_center
+          remove_inside: true
+          log_stats: false
+          stats_log_period_ms: 1000
+          publish_visualization: false
+          visualization_topic: "/cloud_registered_crop_filter/markers"
+          visualization_period_ms: 200
+          z_plane_size: 10.0
+          z_plane_thickness: 0.03
+          box_padding: 0.1
+          position:
+            x: 0.0
+            y: 0.0
+            z: 0.0
+          box_size:
+            x: 12.0
+            y: 6.0
+            z: 3.5
+          positions:
+            x:
+            - 0.0
+            y:
+            - 0.0
+            z:
+            - 0.0
+          box_sizes:
+            x:
+            - 0.1
+            y:
+            - 0.1
+            z:
+            - 0.1
+        raycasting:
+          enable: true
+          batch_update_size: 1
+          ray_range:
+          - 0.35
+          - 10.0
+          local_update_box:
+          - 12.0
+          - 12.0
+          - 2.0
+          unk_thresh: 0.7
+          p_hit: 0.9
+          p_miss: 0.45
+          p_min: 0.12
+          p_max: 0.97
+          p_occ: 0.85
+          p_free: 0.499
+          parallel_enable: false
+          num_threads: 4
+        decay:
+          enable: true
+          keep_time: 0.3
+          clear_time: 0.9
+          active_list_enable: false
+        projection:
+          enable: true
+          prior_map:
+            enable: false
+            yaml_path: ''
+            pgm_path: ''
+            frame_id: map
+          scan_z_min_abs: -0.3
+          scan_z_max_abs: 1.5
+          unknown_as_occupied: false
+          min_observed_voxels: 2
+          surface_height_delta_max: 0.25
+          wall_height_delta_min: 0.45
+          wall_occupancy_ratio_min: 0.75
+          tunnel_height_delta_min: 0.55
+          tunnel_height_delta_max: 0.6
+          tunnel_occupancy_ratio_max: 0.4
+          passable_cost: 200
+          passable_as_free: false
+          hysteresis_enable: false
+          hysteresis_count: 2
+          obstacle_hold_time: 0.6
+          mask_filter_en: true
+          fill_occ_min: 8
+          denoise_occ_max: 0
+        field:
+          enable: true
+          inflation_radius: 0.0
+          max_distance: 6.0
+          min_distance: -3.0
+          clamp_distance: true
+          interpolation: quadratic
+          update_rate: 10.0
+        performance:
+          enable: false
+          detailed_csv_enable: false
+          summary_csv_enable: false
+          detailed_csv_path: "/tmp/rog_map_perf_detailed.csv"
+          summary_csv_path: "/tmp/rog_map_perf_summary.csv"
+          run_id: ''
+          scenario: ''
+          variant: ''
+          csv_flush_every_n: 30
+          print_enable: false
+          summary_rate: 1.0
+          dirty_column_enable: true
+          dirty_full_ratio: 0.3
+          parallel_raycast_enable: false
+          raycast_num_threads: 4
+        visualization:
+          enable: true
+          frame_id: odom
+          rate: 2.0
+          range:
+          - 12.0
+          - 12.0
+          - 2.0
+      corridor:
+        robot_radius: 0.32
+        extra_margin: 0.08
+      smac_2d:
+        use_esdf_cost: true
+        esdf_weight: 4.0
+        esdf_decay: 0.6
+        esdf_max_cost: 6.0
+      minco_optimizer:
+        opt_freq: 20.0
+        traj_goal_tolerance: 0.06
+        enable_yaw_opt: false
+        safe_dist: 0.5
+        collision_dist: 0.24
+        lookahead_dist: 8.0
+        max_velocity: 3.4
+        max_acceleration: 5.0
+        max_yaw_dot: 5.0
+        turn_angle_deadzone: 0.18
+        turn_angle_saturation: 1.35
+        min_turn_vel: 1.3
+        decay_power: 1.6
+        time_allocation_iters: 15
+        smooth_eps: 0.01
+        integral_res: 16
+        opt_accuracy: 0.001
+        print_optimizer_log: false
+        penalty_weight_time: 220.0
+        penalty_weight_pos: 200000.0
+        penalty_weight_vel: 15000.0
+        penalty_weight_acc: 1500.0
+        penalty_weight_att: 1200.0
+      recovery_server:
+        fail_threshold: 5
+        cooldown_sec: 1.0
+        recovery_window_sec: 3.0
+        escape_speed: 0.5
+smoother_server:
+  ros__parameters:
+    use_sim_time: false
+    smoother_plugins:
+    - simple_smoother
+    simple_smoother:
+      plugin: nav2_smoother::SimpleSmoother
+      tolerance: 1.0e-10
+      max_its: 1000
+      do_refinement: true
+behavior_server:
+  ros__parameters:
+    use_sim_time: false
+    local_costmap_topic: local_costmap/costmap_raw
+    global_costmap_topic: global_costmap/costmap_raw
+    local_footprint_topic: local_costmap/published_footprint
+    global_footprint_topic: global_costmap/published_footprint
+    cycle_frequency: 10.0
+    behavior_plugins:
+    - spin
+    - backup
+    - drive_on_heading
+    - assisted_teleop
+    - wait
+    spin:
+      plugin: nav2_behaviors/Spin
+    backup:
+      plugin: pb_nav2_behaviors/BackUpFreeSpace
+      footprint_radius: 0.382
+    drive_on_heading:
+      plugin: nav2_behaviors/DriveOnHeading
+    wait:
+      plugin: nav2_behaviors/Wait
+    assisted_teleop:
+      plugin: nav2_behaviors/AssistedTeleop
+    local_frame: odom
+    global_frame: odom
+    robot_base_frame: gimbal_yaw_fake
+    transform_tolerance: 0.1
+    simulate_ahead_time: 2.0
+    max_rotational_vel: 1.0
+    min_rotational_vel: 0.4
+    rotational_acc_lim: 3.2
+waypoint_follower:
+  ros__parameters:
+    use_sim_time: false
+    loop_rate: 20
+    stop_on_failure: false
+    waypoint_task_executor_plugin: wait_at_waypoint
+    wait_at_waypoint:
+      plugin: nav2_waypoint_follower::WaitAtWaypoint
+      enabled: true
+      waypoint_pause_duration: 200
+velocity_smoother:
+  ros__parameters:
+    use_sim_time: false
+    smoothing_frequency: 50.0
+    scale_velocities: true
+    feedback: OPEN_LOOP
+    max_velocity:
+    - 3.4
+    - 3.4
+    - 5.0
+    min_velocity:
+    - -3.4
+    - -3.4
+    - -5.0
+    max_accel:
+    - 9.5
+    - 9.5
+    - 6.0
+    max_decel:
+    - -10.0
+    - -10.0
+    - -6.0
+    odom_topic: odometry
+    odom_duration: 0.1
+    deadband_velocity:
+    - 0.0
+    - 0.0
+    - 0.0
+    velocity_timeout: 1.0
+pb_teleop_twist_joy_node:
+  ros__parameters:
+    publish_stamped_twist: true
+    use_sim_time: false
+    robot_base_frame: gimbal_yaw
+    control_mode: auto_control
+    require_enable_button: true
+    enable_button: 4
+    enable_turbo_button: 5
+    axis_chassis:
+      x: 1
+      y: 0
+      yaw: 6
+    scale_chassis:
+      x: 2.5
+      y: 2.5
+      yaw: 3.0
+    scale_chassis_turbo:
+      x: 4.0
+      y: 4.0
+      yaw: 6.0
+    axis_gimbal:
+      roll: -1
+      pitch: 4
+      yaw: 3
+    scale_gimbal:
+      roll: 0.0
+      pitch: -1.0
+      yaw: 2.5
+    scale_gimbal_turbo:
+      roll: 0.0
+      pitch: -1.5
+      yaw: 3.5

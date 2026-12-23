@@ -82,8 +82,10 @@ private:
   float spin_speed_;
   double translation_scale_{1.0};
   double max_odom_age_{0.5};
+  double yaw_prediction_horizon_{0.0};
+  double measured_yaw_rate_{0.0};
 
-  float current_robot_base_angle_{0.0f};
+  double current_robot_base_angle_{0.0};
   rclcpp::Time odom_stamp_{0, 0, RCL_ROS_TIME};
   bool odom_ready_{false};
 };
