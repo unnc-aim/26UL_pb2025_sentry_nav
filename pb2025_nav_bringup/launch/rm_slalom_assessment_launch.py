@@ -1,9 +1,10 @@
 # One-command RMUL 2027 Complete-Form 6m x 1m Slalom Assessment Launch
 import os
+import time
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, TextSubstitution
 from launch_ros.actions import Node
@@ -40,12 +41,28 @@ def generate_launch_description():
         }.items(),
     )
 
+    output = os.path.expanduser(
+        "~/sentry_ws/log/slalom/"
+        + time.strftime("%Y%m%d_%H%M%S")
+        + f"_{time.time_ns()}"
+    )
+    output = os.environ.get("RMSIM_SLALOM_LOG", output)
+    os.makedirs(output, exist_ok=True)
+    recorder = Node(
+        package="rmsim_motion_trace",
+        executable="motion_trace",
+        arguments=[os.path.join(output, "motion.csv")],
+        output="screen",
+    )
     slalom_runner = Node(
         package="pb2025_nav_bringup",
         executable="run_slalom_assessment.py",
         name="rmul_slalom_assessment_runner",
         output="screen",
+        on_exit=Shutdown(reason="Slalom runner exited"),
         arguments=[
+            "--log-dir",
+            output,
             "--semantics-file",
             semantics_file,
             "--bt-xml",
@@ -64,6 +81,7 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "world",
                 default_value="slalom_6m_20261222",
+                choices=["slalom_6m_20261222", "slalom_6m_20261222_return"],
                 description="Slalom map name in map/reality/ (must have <world>.semantics.yaml with slalom_course)",
             ),
             DeclareLaunchArgument(
@@ -85,6 +103,7 @@ def generate_launch_description():
                     bringup_dir, "config", "reality", "nav2_params_slalom.yaml"
                 ),
             ),
+            recorder,
             nav_launch,
             slalom_runner,
         ]

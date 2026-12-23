@@ -37,6 +37,10 @@ public:
   explicit SensorScanGenerationNode(const rclcpp::NodeOptions & options);
 
 private:
+  bool independent_odometry_{false};
+  int64_t paired_scan_ns_{0};
+  bool emitPose(const nav_msgs::msg::Odometry::ConstSharedPtr & msg, const rclcpp::Time & stamp);
+  void odometryHandler(const nav_msgs::msg::Odometry::ConstSharedPtr & msg);
   void laserCloudAndOdometryHandler(
     const nav_msgs::msg::Odometry::ConstSharedPtr & odometry,
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr & laserCloud2);

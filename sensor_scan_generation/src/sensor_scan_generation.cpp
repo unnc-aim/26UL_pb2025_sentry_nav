@@ -52,6 +52,12 @@ SensorScanGenerationNode::SensorScanGenerationNode(const rclcpp::NodeOptions & o
   odometry_sub_.subscribe(this, "lidar_odometry", qos_profile);
   laser_cloud_sub_.subscribe(this, "registered_scan", qos_profile);
 
+  independent_odometry_ = declare_parameter<bool>("independent_odometry", false);
+  if (independent_odometry_) {
+    // Register before the cloud synchronizer. Deliver the pose to control
+    // without waiting for the corresponding transformed point cloud.
+    odometry_sub_.registerCallback(&SensorScanGenerationNode::odometryHandler, this);
+  }
   sync_ = std::make_unique<message_filters::Synchronizer<SyncPolicy>>(
     SyncPolicy(100), odometry_sub_, laser_cloud_sub_);
   sync_->registerCallback(std::bind(
@@ -63,6 +69,42 @@ void SensorScanGenerationNode::laserCloudAndOdometryHandler(
   const nav_msgs::msg::Odometry::ConstSharedPtr & odometry_msg,
   const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pcd_msg)
 {
+  // Still pair the scan with the original odometry, never the latest pose.
+  if (!independent_odometry_) {
+    if (!emitPose(odometry_msg, pcd_msg->header.stamp)) {return;}
+  } else if (std::abs((rclcpp::Time(odometry_msg->header.stamp) -
+    rclcpp::Time(pcd_msg->header.stamp)).nanoseconds()) > 1000000) {
+    // Per-scan Point-LIO uses lidar_end_time for both. Allow sub-ms rounding in PCL.
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Unpaired sensor scan, skipping");
+    return;
+  } else {
+    paired_scan_ns_ = rclcpp::Time(pcd_msg->header.stamp).nanoseconds();
+  }
+  tf2::Transform tf_odom_to_lidar;
+  tf2::fromMsg(odometry_msg->pose.pose, tf_odom_to_lidar);
+  sensor_msgs::msg::PointCloud2 out;
+  pcl_ros::transformPointCloud(lidar_frame_, tf_odom_to_lidar.inverse(), *pcd_msg, out);
+  pub_laser_cloud_->publish(out);
+}
+
+void SensorScanGenerationNode::odometryHandler(
+  const nav_msgs::msg::Odometry::ConstSharedPtr & msg)
+{
+  const auto stamp = rclcpp::Time(msg->header.stamp);
+  // Stream independently after the first matched scan. A prolonged
+  // cloud outage must not keep control alive on pose messages alone.
+  const int64_t gap = stamp.nanoseconds() - paired_scan_ns_;
+  if (paired_scan_ns_ <= 0 || gap < 0 || gap > 150000000 ||
+    stamp.nanoseconds() <= 0 ||
+    (previous_odometry_valid_ && stamp <= previous_odometry_stamp_)) {
+    return;
+  }
+  emitPose(msg, stamp);
+}
+
+bool SensorScanGenerationNode::emitPose(
+  const nav_msgs::msg::Odometry::ConstSharedPtr & odometry_msg, const rclcpp::Time & stamp)
+{
   tf2::Transform tf_lidar_to_chassis;
   tf2::Transform tf_odom_to_chassis;
   tf2::Transform tf_odom_to_robot_base;
@@ -70,33 +112,30 @@ void SensorScanGenerationNode::laserCloudAndOdometryHandler(
 
   tf2::fromMsg(odometry_msg->pose.pose, tf_odom_to_lidar);
   try {
-    tf_lidar_to_robot_base_ = getTransform(lidar_frame_, robot_base_frame_, pcd_msg->header.stamp);
-    tf_lidar_to_chassis = getTransform(lidar_frame_, base_frame_, pcd_msg->header.stamp);
+    tf_lidar_to_robot_base_ = getTransform(lidar_frame_, robot_base_frame_, stamp);
+    tf_lidar_to_chassis = getTransform(lidar_frame_, base_frame_, stamp);
   } catch (const tf2::TransformException & ex) {
     RCLCPP_WARN_THROTTLE(
       this->get_logger(), *this->get_clock(), 2000,
       "TF lookup failed: %s. Skipping scan and odometry.", ex.what());
-    return;
+    return false;
   }
 
   tf_odom_to_chassis = tf_odom_to_lidar * tf_lidar_to_chassis;
   tf_odom_to_robot_base = tf_odom_to_lidar * tf_lidar_to_robot_base_;
 
   publishTransform(
-    tf_odom_to_chassis, odometry_msg->header.frame_id, base_frame_, pcd_msg->header.stamp);
+    tf_odom_to_chassis, odometry_msg->header.frame_id, base_frame_, stamp);
   publishOdometry(
-    tf_odom_to_robot_base, odometry_msg->header.frame_id, robot_base_frame_, pcd_msg->header.stamp);
-
-  sensor_msgs::msg::PointCloud2 out;
-  pcl_ros::transformPointCloud(lidar_frame_, tf_odom_to_lidar.inverse(), *pcd_msg, out);
-  pub_laser_cloud_->publish(out);
+    tf_odom_to_robot_base, odometry_msg->header.frame_id, robot_base_frame_, stamp);
+  return true;
 }
 
 tf2::Transform SensorScanGenerationNode::getTransform(
   const std::string & target_frame, const std::string & source_frame, const rclcpp::Time & time)
 {
   auto transform_stamped = tf_buffer_->lookupTransform(
-    target_frame, source_frame, time, rclcpp::Duration::from_seconds(0.5));
+    target_frame, source_frame, time, rclcpp::Duration::from_seconds(independent_odometry_ ? 0.075 : 0.5));
   tf2::Transform transform;
   tf2::fromMsg(transform_stamped.transform, transform);
   return transform;
@@ -131,7 +170,7 @@ void SensorScanGenerationNode::publishOdometry(
 
   if (previous_odometry_valid_) {
     const double dt = (stamp - previous_odometry_stamp_).seconds();
-    if (dt > 0.0) {
+    if (dt > 0.0 && (!independent_odometry_ || dt < .25)) {
       const auto inverse_rotation = transform.getRotation().inverse();
       const auto linear_velocity = tf2::quatRotate(
         inverse_rotation, (transform.getOrigin() - previous_transform_.getOrigin()) / dt);

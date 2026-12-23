@@ -1,49 +1,9 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<root BTCPP_format="3"
-      main_tree_to_execute="MainTree">
+<root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
-    <RecoveryNode name="NavigateRecovery"
-                  number_of_retries="10">
-      <PipelineSequence name="NavigateWithReplanning">
-        <RateController hz="5.0">
-          <RecoveryNode name="ComputePathThroughPoses"
-                        number_of_retries="1">
-            <ReactiveSequence>
-              <!-- Keep BT RemovePassedGoals tight (0.22m) so runner half-plane gates control shoulder transitions cleanly -->
-              <RemovePassedGoals input_goals="{goals}"
-                                 output_goals="{goals}"
-                                 radius="0.22"
-                                 global_frame="map"
-                                 robot_base_frame="gimbal_yaw_fake"/>
-              <ComputePathThroughPoses goals="{goals}"
-                                       path="{path}"
-                                       planner_id="GridBased"/>
-            </ReactiveSequence>
-            <ClearEntireCostmap name="ClearGlobalCostmap-Context"
-                                service_name="global_costmap/clear_entirely_global_costmap"/>
-          </RecoveryNode>
-        </RateController>
-        <RecoveryNode name="FollowPath"
-                      number_of_retries="10">
-          <FollowPath path="{path}"
-                      controller_id="FollowPath"/>
-          <ClearEntireCostmap name="ClearLocalCostmap-Context"
-                              service_name="local_costmap/clear_entirely_local_costmap"/>
-        </RecoveryNode>
-      </PipelineSequence>
-      <ReactiveFallback name="RecoveryFallback">
-        <GoalUpdated/>
-        <RoundRobin name="RecoveryActions">
-          <Sequence name="ClearingActions">
-            <ClearEntireCostmap name="ClearLocalCostmap-Subtree"
-                                service_name="local_costmap/clear_entirely_local_costmap"/>
-            <ClearEntireCostmap name="ClearGlobalCostmap-Subtree"
-                                service_name="global_costmap/clear_entirely_global_costmap"/>
-          </Sequence>
-          <BackUp backup_dist="0.6"
-                  backup_speed="0.8"/>
-        </RoundRobin>
-      </ReactiveFallback>
-    </RecoveryNode>
+    <Sequence>
+      <ComputePathThroughPoses goals="{goals}" path="{raw}" planner_id="GridBased"/>
+      <SmoothPath unsmoothed_path="{raw}" smoothed_path="{path}" smoother_id="simple_smoother" max_smoothing_duration="0.4" check_for_collisions="true"/>
+      <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="general_goal_checker"/>
+    </Sequence>
   </BehaviorTree>
 </root>

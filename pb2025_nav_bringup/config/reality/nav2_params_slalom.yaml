@@ -102,6 +102,7 @@ loam_interface:
 
 sensor_scan_generation:
   ros__parameters:
+    independent_odometry: True
     use_sim_time: False
     lidar_frame: "front_mid360"
     base_frame: "base_footprint"
@@ -166,7 +167,8 @@ fake_vel_transform:
     output_cmd_vel_topic: "cmd_vel"
     cmd_spin_topic: "cmd_spin"
     init_spin_speed: 0.0
-    max_odom_age: 0.5
+    max_odom_age: 0.25
+    yaw_prediction_horizon: 0.15
     publish_navigation_heading: true
     translation_scale: -1.0
 
@@ -381,7 +383,7 @@ controller_server:
   ros__parameters:
     use_sim_time: False
     odom_topic: odometry
-    controller_frequency: 32.0
+    controller_frequency: 50.0
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.001
     min_theta_velocity_threshold: 0.001
@@ -402,14 +404,19 @@ controller_server:
       plugin: "pb_omni_pid_pursuit_controller::PredictivePursuit"
       # Odometry linear velocity is in this physical child frame.
       velocity_frame: "gimbal_yaw"
+      tracking_prediction_horizon: 0.15
+      continuous_tracking: True
+      command_response_s: 0.19
+      # slalom_6m_20261222 and _return, map metres. P1 and P3 run south.
+      center_segments_map: [6.22, -0.64, 6.22, -1.72, 6.19, -2.56, 6.19, -3.69]
       transform_tolerance: 0.3
       v_linear_max: 4.5
       linear_acceleration: 4.3
       tracking_deceleration: 4.5
       linear_jerk: 16.0
-      path_lateral_acceleration: 5.0
-      footprint_radius: 0.30   # proven zero-stall v6 radius (~20cm chassis + 10cm margin; leaves 75cm in 1.35m corridor)
-      collision_reaction_time: 0.12  # proven real hardware latency margin
+      path_lateral_acceleration: 5.5
+      footprint_radius: 0.30  # original v9 nominal radius; Nav2 footprint padding retained
+      collision_reaction_time: 0.12  # assumed reaction delay, plus measured pose age
 
 local_costmap:
   local_costmap:
@@ -424,7 +431,7 @@ local_costmap:
       width: 12
       height: 12
       resolution: 0.05
-      robot_radius: 0.30       # proven zero-stall v6 radius
+      robot_radius: 0.30
       plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer"]
       intensity_voxel_layer:
         plugin: pb_nav2_costmap_2d::IntensityVoxelLayer
@@ -458,8 +465,8 @@ local_costmap:
         map_subscribe_transient_local: True
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 8.0    # proven zero-stall v6 steep decay (57cm pure cost=0 center lane)
-        inflation_radius: 0.39      # proven zero-stall v6 cushion
+        cost_scaling_factor: 8.0
+        inflation_radius: 0.39
       always_send_full_costmap: False
 
 global_costmap:
@@ -470,7 +477,7 @@ global_costmap:
       publish_frequency: 2.0
       global_frame: map
       robot_base_frame: gimbal_yaw_fake
-      robot_radius: 0.30       # proven zero-stall v6 radius
+      robot_radius: 0.30
       resolution: 0.05
       track_unknown_space: true
       plugins: ["static_layer", "intensity_voxel_layer", "inflation_layer"]
@@ -532,8 +539,8 @@ global_costmap:
         map_subscribe_transient_local: True
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 8.0    # proven zero-stall v6 steep decay (57cm pure cost=0 center lane)
-        inflation_radius: 0.39      # proven zero-stall v6 cushion
+        cost_scaling_factor: 8.0
+        inflation_radius: 0.39
       always_send_full_costmap: False
 
 # The yaml_filename does not need to be specified since it going to be set by defaults in launch.
@@ -559,7 +566,7 @@ planner_server:
     GridBased:
       plugin: "pb_nav2_plugins::ClearancePlanner"
       route_backend: "nav2_theta_star_planner/ThetaStarPlanner"
-      curve_clearance: 0.53  # minimum valid ClearancePlanner margin for narrow corridor (was 0.62)
+      curve_clearance: 0.53  # target planning clearance, not guaranteed body clearance
       how_many_corners: 8
       w_euc_cost: 1.0
       w_traversal_cost: 10.0
@@ -577,8 +584,8 @@ smoother_server:
       plugin: "nav2_smoother::SimpleSmoother"
       tolerance: 1.0e-10
       max_its: 1000
-      w_data: 0.08
-      w_smooth: 0.42
+      w_data: 0.22
+      w_smooth: 0.32
       do_refinement: True
 
 behavior_server:
@@ -594,7 +601,7 @@ behavior_server:
       plugin: "nav2_behaviors/Spin"
     backup:
       plugin: "pb_nav2_behaviors/BackUpFreeSpace"
-      footprint_radius: 0.30   # proven zero-stall v6 recovery radius
+      footprint_radius: 0.30
     drive_on_heading:
       plugin: "nav2_behaviors/DriveOnHeading"
     wait:
@@ -624,7 +631,7 @@ waypoint_follower:
 velocity_smoother:
   ros__parameters:
     use_sim_time: False
-    smoothing_frequency: 40.0
+    smoothing_frequency: 200.0
     scale_velocities: True
     feedback: "OPEN_LOOP"
     max_velocity: [4.5, 4.5, 1.5707963267948966]
@@ -635,7 +642,7 @@ velocity_smoother:
     odom_topic: "odometry"
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]
-    velocity_timeout: 1.0
+    velocity_timeout: 0.25
 
 pb_teleop_twist_joy_node:
   ros__parameters:

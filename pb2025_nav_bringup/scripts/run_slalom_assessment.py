@@ -1,21 +1,6 @@
 #!/usr/bin/env python3
-"""RMUL 2027 Complete-Form 6m x 1m S-Curve Slalom Runner (via official RMSim Nav2).
-
-Waits for bt_navigator ACTIVE, AMCL localization lock (acceptance/localization_ready
-or converged standalone AMCL), and physical RC navigation mode, then dispatches a
-monotonic rolling-horizon window [wps[idx : idx + window_size]] to
-/navigate_through_poses using ClearancePlanner and PredictivePursuit with live
-Mid-360 obstacle avoidance.
-
-Rolling-horizon gating ensures:
-1. Active Nav2 paths stay local (3 waypoints ahead, ~6-9 m), avoiding far-away
-   route rejections and preventing premature braking at intermediate waypoints.
-2. Each waypoint advances strictly monotonically once its geometric pass gate
-   (distance + optional outer-post half-plane constraints) is satisfied, so the
-   robot never oscillates back to an already-passed leg and never skips a post.
-3. Seamless Nav2 BtActionServer in-place goal preemption preserves
-   PredictivePursuit's velocity ramp without stopping between segments.
-"""
+"""Single-pass RMSim slalom with physical RC and ordered map gates."""
+from collections import deque
 import argparse
 import math
 from pathlib import Path
@@ -26,11 +11,12 @@ import yaml
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
 from example_interfaces.msg import Float32
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from lifecycle_msgs.msg import State
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateThroughPoses
 from nav2_msgs.msg import SpeedLimit
+from nav2_msgs.srv import GetCostmap
 from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.action import ActionClient
@@ -76,18 +62,19 @@ def load_slalom_waypoints(semantics_path: Path):
         raise ValueError(f"No slalom_course.waypoints found in {semantics_path}")
     wps = []
     for item in course["waypoints"]:
-        wps.append({
-            "name": str(item.get("name", f"wp_{len(wps) + 1}")),
-            "x": float(item["x"]),
-            "y": float(item["y"]),
-            "yaw": _opt_float(item, "yaw"),
-            "pass_radius": float(item.get("pass_radius", 0.75)),
-            "min_x": _opt_float(item, "min_x"),
-            "max_x": _opt_float(item, "max_x"),
-            "min_y": _opt_float(item, "min_y"),
-            "max_y": _opt_float(item, "max_y"),
-            "window": int(item["window"]) if item.get("window") is not None else None,
-        })
+        wps.append(
+            {
+                "name": str(item.get("name", f"wp_{len(wps) + 1}")),
+                "x": float(item["x"]),
+                "y": float(item["y"]),
+                "yaw": _opt_float(item, "yaw"),
+                "pass_radius": float(item.get("pass_radius", 0.75)),
+                "min_x": _opt_float(item, "min_x"),
+                "max_x": _opt_float(item, "max_x"),
+                "min_y": _opt_float(item, "min_y"),
+                "max_y": _opt_float(item, "max_y"),
+            }
+        )
     return str(course.get("name", semantics_path.stem)), wps
 
 
@@ -122,9 +109,13 @@ def build_pose_list(node: Node, full_wps, start_idx: int, end_idx: int):
         if wp["yaw"] is not None:
             yaw = float(wp["yaw"])
         elif i + 1 < n_total:
-            yaw = math.atan2(full_wps[i + 1]["y"] - wp["y"], full_wps[i + 1]["x"] - wp["x"])
+            yaw = math.atan2(
+                full_wps[i + 1]["y"] - wp["y"], full_wps[i + 1]["x"] - wp["x"]
+            )
         elif i > 0:
-            yaw = math.atan2(wp["y"] - full_wps[i - 1]["y"], wp["x"] - full_wps[i - 1]["x"])
+            yaw = math.atan2(
+                wp["y"] - full_wps[i - 1]["y"], wp["x"] - full_wps[i - 1]["x"]
+            )
         else:
             yaw = 0.0
         qx, qy, qz, qw = _yaw_to_quat(yaw)
@@ -136,6 +127,24 @@ def build_pose_list(node: Node, full_wps, start_idx: int, end_idx: int):
     return poses
 
 
+def stationary_window(samples):
+    """Stationary despite noisy individual finite differences, after goal success only."""
+    if len(samples) < 11 or samples[-1][0] - samples[0][0] < 0.60:
+        return False
+    if any(not math.isfinite(z) for p in samples for z in p):
+        return False
+    t, x, y, u, v, speed, cmd = zip(*samples)
+    if any(not 0 < b - a <= 0.12 for a, b in zip(t, t[1:])):
+        return False
+    return (
+        max(cmd) < 0.01
+        and max(speed) < 0.20
+        and math.hypot(x[-1] - x[0], y[-1] - y[0]) < 0.018
+        and math.hypot(sum(u), sum(v)) / len(u) < 0.04
+        and math.hypot(max(x) - min(x), max(y) - min(y)) < 0.035
+    )
+
+
 class SlalomAssessmentRunner(Node):
     def __init__(self, args):
         super().__init__("rmul_slalom_assessment_runner")
@@ -143,7 +152,25 @@ class SlalomAssessmentRunner(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
-        self.nav_client = ActionClient(self, NavigateThroughPoses, "navigate_through_poses")
+        self.motion_signals = {
+            "raw": (math.nan, math.nan, 0),
+            "smooth": (math.nan, math.nan, 0),
+        }
+        self.measured_xy = (math.nan, math.nan)
+        for label, topic in (
+            ("raw", "cmd_vel_controller"),
+            ("smooth", "cmd_vel_nav2_result"),
+        ):
+            self.create_subscription(
+                Twist,
+                topic,
+                lambda m, k=label: self._cmd_sample(k, m),
+                qos_profile_sensor_data,
+            )
+
+        self.nav_client = ActionClient(
+            self, NavigateThroughPoses, "navigate_through_poses"
+        )
         self.bt_state_client = self.create_client(GetState, "bt_navigator/get_state")
         self.speed_limit_pub = self.create_publisher(SpeedLimit, "speed_limit", 10)
         self.spin_pub = self.create_publisher(Float32, "cmd_spin", 10)
@@ -153,17 +180,26 @@ class SlalomAssessmentRunner(Node):
         self.loc_probe_last_mono = 0.0
         self.amcl_cov = None
         self.amcl_stamp_mono = 0.0
+        self.odom_ns = 0
+        self.yaw_rate = 0.0
+        self.tf_age = math.inf
         self.odom_speed = 0.0
         self.odom_stamp_mono = 0.0
         self.rc_inputs = {}
         self.rc_stamps = {}
 
-        self.create_subscription(Bool, "acceptance/localization_ready", self._cb_loc_ready, 10)
         self.create_subscription(
-            PoseWithCovarianceStamped, "amcl_pose", self._cb_amcl_pose,
+            Bool, "acceptance/localization_ready", self._cb_loc_ready, 10
+        )
+        self.create_subscription(
+            PoseWithCovarianceStamped,
+            "amcl_pose",
+            self._cb_amcl_pose,
             QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE),
         )
-        self.create_subscription(Odometry, "odometry", self._cb_odom, qos_profile_sensor_data)
+        self.create_subscription(
+            Odometry, "odometry", self._cb_odom, qos_profile_sensor_data
+        )
 
         if UnifiedInput is not None:
             for src_name, topic in (
@@ -171,38 +207,99 @@ class SlalomAssessmentRunner(Node):
                 ("ndj", "/universal_controller/input/ndj"),
             ):
                 self.create_subscription(
-                    UnifiedInput, topic,
+                    UnifiedInput,
+                    topic,
                     lambda msg, s=src_name: self._cb_rc(s, msg),
                     qos_profile_sensor_data,
                 )
 
+    def _cmd_sample(self, label, msg):
+        self.motion_signals[label] = (
+            msg.linear.x,
+            msg.linear.y,
+            self.get_clock().now().nanoseconds,
+        )
+
     def _cb_loc_ready(self, msg: Bool):
         self.loc_probe_last_mono = time.monotonic()
-        if msg.data:
-            self.loc_ready = True
+        self.loc_ready = bool(msg.data)
 
     def _cb_amcl_pose(self, msg: PoseWithCovarianceStamped):
+        age = (
+            self.get_clock().now().nanoseconds
+            - Time.from_msg(msg.header.stamp).nanoseconds
+        ) * 1e-9
+        if not -0.05 <= age < 5.0:
+            self.amcl_cov = None
+            return
         cov = msg.pose.covariance
         self.amcl_cov = (float(cov[0]), float(cov[7]), float(cov[35]))
-        self.amcl_stamp_mono = time.monotonic()
+        self.amcl_stamp_mono = time.monotonic() - max(0.0, age)
 
     def _cb_odom(self, msg: Odometry):
-        vx = msg.twist.twist.linear.x
-        vy = msg.twist.twist.linear.y
-        self.odom_speed = math.hypot(vx, vy)
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds
+        twist = msg.twist.twist
+        speed = math.hypot(twist.linear.x, twist.linear.y)
+        if (
+            msg.header.frame_id != "odom"
+            or msg.child_frame_id != "gimbal_yaw"
+            or (not math.isfinite(speed) or not math.isfinite(twist.angular.z))
+        ):
+            self.odom_stamp_mono = 0.0
+            return
+        if stamp <= self.odom_ns:
+            return
+        self.odom_ns = stamp
+        # Rotate child-frame odometry at its sample stamp into the same axes as Nav2.
+        q = msg.pose.pose.orientation
+        angle = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        c, s = math.cos(angle), math.sin(angle)
+        self.measured_xy = (
+            twist.linear.x * c - twist.linear.y * s,
+            twist.linear.x * s + twist.linear.y * c,
+        )
+        self.odom_speed = speed
+        self.yaw_rate = twist.angular.z
         self.odom_stamp_mono = time.monotonic()
 
+    def odom_age(self):
+        return (self.get_clock().now().nanoseconds - self.odom_ns) * 1e-9
+
+    def motion_fresh(self):
+        return (
+            self.odom_ns > 0
+            and -0.05 <= self.odom_age() < 0.25
+            and time.monotonic() - self.odom_stamp_mono < 0.25
+        )
+
     def _cb_rc(self, src_name: str, msg):
+        if (
+            src_name in self.rc_inputs
+            and Time.from_msg(msg.header.stamp).nanoseconds
+            <= (Time.from_msg(self.rc_inputs[src_name].header.stamp).nanoseconds)
+            and not msg.emergency_stop
+            and msg.connected
+            and msg.navigation_enabled
+        ):
+            return
         self.rc_inputs[src_name] = msg
         self.rc_stamps[src_name] = time.monotonic()
 
     def get_map_pose(self):
         try:
             tf = self.tf_buffer.lookup_transform("map", "base_footprint", Time())
+            self.tf_age = (
+                self.get_clock().now().nanoseconds
+                - Time.from_msg(tf.header.stamp).nanoseconds
+            ) * 1e-9
+            if not -0.05 <= self.tf_age < 0.25:
+                return None
             t = tf.transform.translation
             q = tf.transform.rotation
-            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-            return t.x, t.y, yaw
+            yaw = math.atan2(
+                2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+            )
+            return (t.x, t.y, yaw) if math.isfinite(t.x + t.y + yaw) else None
         except Exception:
             return None
 
@@ -219,17 +316,18 @@ class SlalomAssessmentRunner(Node):
 
     def is_localized(self) -> bool:
         pose = self.get_map_pose()
-        if pose is None:
+        if pose is None or not self.motion_fresh():
             return False
-        if self.loc_ready:
-            return True
+        if self.loc_probe_last_mono:
+            return self.loc_ready
         now = time.monotonic()
-        probe_active = self.loc_probe_last_mono > 0.0 and (now - self.loc_probe_last_mono) < 5.0
-        if probe_active:
-            return False
-        if (now - self.start_mono) >= 3.0 and self.amcl_cov is not None and (now - self.amcl_stamp_mono) < 5.0:
+        if (
+            (now - self.start_mono) >= 3.0
+            and self.amcl_cov is not None
+            and (now - self.amcl_stamp_mono) < 5.0
+        ):
             cx, cy, cyaw = self.amcl_cov
-            if cx < 0.08 and cy < 0.08 and cyaw < 0.12:
+            if 0 <= cx < 0.08 and 0 <= cy < 0.08 and 0 <= cyaw < 0.12:
                 return True
         return False
 
@@ -238,8 +336,24 @@ class SlalomAssessmentRunner(Node):
         now = time.monotonic()
         for src in ("vtm", "ndj"):
             msg = self.rc_inputs.get(src)
-            if msg is not None and (now - self.rc_stamps.get(src, 0.0)) < 0.5 and msg.connected:
-                return True, True, bool(msg.emergency_stop), bool(msg.navigation_enabled), src
+            if msg is None:
+                continue
+            age = (
+                self.get_clock().now().nanoseconds
+                - Time.from_msg(msg.header.stamp).nanoseconds
+            ) * 1e-9
+            if (
+                -0.05 <= age < 0.5
+                and (now - self.rc_stamps.get(src, 0.0)) < 0.5
+                and msg.connected
+            ):
+                return (
+                    True,
+                    True,
+                    bool(msg.emergency_stop),
+                    bool(msg.navigation_enabled),
+                    src,
+                )
         return False, False, True, False, "none"
 
     def publish_limits(self):
@@ -259,7 +373,11 @@ class SlalomAssessmentRunner(Node):
         try:
             cancel_future = goal_handle.cancel_goal_async()
             t_c = time.monotonic()
-            while rclpy.ok() and not cancel_future.done() and (time.monotonic() - t_c) < 2.0:
+            while (
+                rclpy.ok()
+                and not cancel_future.done()
+                and (time.monotonic() - t_c) < 2.0
+            ):
                 rclpy.spin_once(self, timeout_sec=0.02)
         except Exception:
             pass
@@ -271,10 +389,18 @@ class SlalomAssessmentRunner(Node):
             self.get_logger().error(f"[SLALOM] BT XML not found: {bt_path}")
             return 1
 
-        win_default = max(1, int(self.args.window_size))
-        speed_desc = "FULL (4.5 m/s)" if self.args.speed_limit <= 0.0 else f"{self.args.speed_limit:.2f} m/s"
+        if len(wps) < 2 or not all(
+            math.isfinite(w[k]) for w in wps for k in ("x", "y", "pass_radius")
+        ):
+            raise ValueError("Invalid course")
+
+        speed_desc = (
+            "FULL (4.5 m/s)"
+            if self.args.speed_limit <= 0.0
+            else f"{self.args.speed_limit:.2f} m/s"
+        )
         self.get_logger().info(
-            f"[SLALOM] 准备就绪: course={course_name} ({len(wps)} waypoints, window={win_default}), "
+            f"[SLALOM] 准备就绪: course={course_name} ({len(wps)} waypoints, continuous), "
             f"speed_limit={speed_desc}, spin={self.args.spin_speed:.2f} rad/s"
         )
 
@@ -283,7 +409,10 @@ class SlalomAssessmentRunner(Node):
         last_log = 0.0
         while rclpy.ok():
             rclpy.spin_once(self, timeout_sec=0.05)
-            if self.nav_client.wait_for_server(timeout_sec=0.2) and self.is_bt_navigator_active():
+            if (
+                self.nav_client.wait_for_server(timeout_sec=0.2)
+                and self.is_bt_navigator_active()
+            ):
                 break
             if time.monotonic() - last_log > 2.0:
                 self.get_logger().info("[SLALOM] 等待 Nav2 生命周期节点激活 (bt_navigator)...")
@@ -309,21 +438,26 @@ class SlalomAssessmentRunner(Node):
                 f"[SLALOM] 定位已锁定: x={pose[0]:.2f}, y={pose[1]:.2f}, yaw={pose[2]:.2f} rad"
             )
 
-        for _ in range(3):
-            self.publish_limits()
-            rclpy.spin_once(self, timeout_sec=0.05)
-
         # 3. Wait for physical RC navigation gate (debounced 0.3s)
         if self.args.wait_for_rc:
             if UnifiedInput is None:
-                self.get_logger().error("[SLALOM] 无法导入 universal_controller.msg.UnifiedInput")
+                self.get_logger().error(
+                    "[SLALOM] 无法导入 universal_controller.msg.UnifiedInput"
+                )
                 return 1
             last_log = 0.0
             ready_since = None
             while rclpy.ok():
                 rclpy.spin_once(self, timeout_sec=0.05)
                 fresh, conn, estop, nav_on, src = self.active_rc_state()
-                if fresh and conn and (not estop) and nav_on:
+                if (
+                    fresh
+                    and conn
+                    and (not estop)
+                    and nav_on
+                    and self.motion_fresh()
+                    and (not self.args.wait_for_localization or self.is_localized())
+                ):
                     if ready_since is None:
                         ready_since = time.monotonic()
                     elif time.monotonic() - ready_since >= 0.3:
@@ -340,262 +474,274 @@ class SlalomAssessmentRunner(Node):
             if not rclpy.ok():
                 return 130
 
-        # 4. Monotonic rolling-horizon dispatcher
+        if self.args.wait_for_localization and not self.is_localized():
+            self.get_logger().error("[SLALOM] 起步前定位失效，未发送导航任务")
+            return 4
+        return self._drive(wps, bt_path)
+
+    def _restart_clear(self, grid):
+        """Require a fresh local map and clearance outside the swept body."""
+        m = grid.metadata
+        stamp = Time.from_msg(grid.header.stamp)
+        dt = (self.get_clock().now().nanoseconds - stamp.nanoseconds) * 1.0e-9
+        if (
+            not -0.05 <= dt < 0.25
+            or grid.header.frame_id != "odom"
+            or not 0 < m.resolution <= 0.10
+            or abs(m.origin.orientation.z) > 1e-5
+            or len(grid.data) != m.size_x * m.size_y
+        ):
+            return False
+        try:
+            tf = self.tf_buffer.lookup_transform("odom", "gimbal_yaw_fake", Time())
+        except Exception:
+            return False
+        age = (
+            self.get_clock().now().nanoseconds
+            - Time.from_msg(tf.header.stamp).nanoseconds
+        ) * 1.0e-9
+        if not -0.05 <= age < 0.25:
+            return False
+        x = tf.transform.translation.x - m.origin.position.x
+        y = tf.transform.translation.y - m.origin.position.y
+        # Re-arming only: require a clear margin during the stopped grid check.
+        margin = 0.46
+        step = m.resolution
+        for iy in range(
+            math.floor((y - margin) / step), math.floor((y + margin) / step) + 1
+        ):
+            for ix in range(
+                math.floor((x - margin) / step), math.floor((x + margin) / step) + 1
+            ):
+                if not (0 <= ix < m.size_x and 0 <= iy < m.size_y):
+                    return False
+                dx = max(0.0, abs((ix + 0.5) * step - x) - step / 2)
+                dy = max(0.0, abs((iy + 0.5) * step - y) - step / 2)
+                if (
+                    math.hypot(dx, dy) <= margin
+                    and grid.data[iy * m.size_x + ix] >= 254
+                ):
+                    return False
+        return True
+
+    def _drive(self, wps, bt_path):
+        # One continuous goal, with one bounded retry after a stationary abort.
+        local_grid = self.create_client(GetCostmap, "local_costmap/get_costmap")
+        recheck = None
+        retried = False
+        samples = deque()
+        goal = NavigateThroughPoses.Goal()
+        goal.poses = build_pose_list(self, wps, 0, len(wps))
+        goal.behavior_tree = str(bt_path)
+        log = self.get_logger()
+        begin = time.monotonic()
+        dispatched = begin
+        peak = 0.0
+        moving = None
+        stopped = None
         last_idx = len(wps) - 1
         idx = 0
-
-        def _desired_win(i: int) -> int:
-            w = wps[i].get("window")
-            return max(1, int(w)) if w is not None else win_default
-
-        cur_win = _desired_win(0)
-
-        active_goal_handle = None
-        active_result_future = None
-        active_sent_range = None  # (start_idx, end_idx)
-
-        pending_send_future = None
-        pending_range = None
-        next_dispatch_mono = 0.0
-        abort_retries = 0
-        reject_retries = 0
-
-        def _dispatch_window(start_i: int, win_sz: int):
-            nonlocal pending_send_future, pending_range
-            end_i = min(len(wps), start_i + max(1, win_sz))
-            goal_msg = NavigateThroughPoses.Goal()
-            goal_msg.poses = build_pose_list(self, wps, start_i, end_i)
-            goal_msg.behavior_tree = str(bt_path)
-            self.publish_limits()
-            pending_send_future = self.nav_client.send_goal_async(goal_msg)
-            pending_range = (start_i, end_i)
-            names = " -> ".join(wps[k]["name"] for k in range(start_i, end_i))
-            self.get_logger().info(
-                f"[SLALOM] 窗口更新 [{start_i + 1}..{end_i}/{len(wps)}]: {names}"
+        handle = pending = result = None
+        rc_source = self.active_rc_state()[-1] if self.args.wait_for_rc else None
+        csv_path = Path(self.args.log_dir) / "slalom_last_run.csv"
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        log.info(f"[SLALOM] 轨迹记录 {csv_path}")
+        last_sample = 0.0
+        last_report = 0.0
+        with csv_path.open("w", encoding="utf-8") as trace:
+            trace.write(
+                "t_sec,x,y,yaw,speed,idx,target,odom_age,tf_age,yaw_rate,stamp_ns,vx_odom,vy_odom,raw_vx,raw_vy,raw_rx_ns,smooth_vx,smooth_vy,smooth_rx_ns\n"
             )
-
-        # Initial goal dispatch (wait up to 5 attempts if bt_navigator briefly rejects)
-        t_dispatch = time.monotonic()
-        t_move_start = None
-        peak_speed = 0.0
-        last_status_log = 0.0
-        last_csv_log = 0.0
-        aborted_by_rc = False
-        final_status = GoalStatus.STATUS_UNKNOWN
-
-        csv_f = None
-        evt_f = None
-        try:
-            csv_f = open("/tmp/slalom_last_run.csv", "w", encoding="utf-8")
-            csv_f.write("t_sec,x,y,yaw,speed,idx,target\n")
-            evt_f = open("/tmp/slalom_last_run_events.log", "w", encoding="utf-8")
-            evt_f.write(f"START course={course_name} window={win_default} speed_limit={self.args.speed_limit}\n")
-            evt_f.flush()
-        except Exception:
-            csv_f = None
-            evt_f = None
-
-        def _log_evt(msg: str):
-            if evt_f is not None:
-                try:
-                    evt_f.write(f"{time.monotonic() - t_dispatch:6.2f}s {msg}\n")
-                    evt_f.flush()
-                except Exception:
-                    pass
-
-        _dispatch_window(idx, cur_win)
-        _log_evt(f"DISPATCH idx={idx} win={cur_win} target={wps[idx]['name']}")
-
-        while rclpy.ok():
-            rclpy.spin_once(self, timeout_sec=0.02)
-            now = time.monotonic()
-
-            if self.odom_speed > peak_speed:
-                peak_speed = self.odom_speed
-            if t_move_start is None and self.odom_speed > 0.08:
-                t_move_start = now
-
-            # (a) Immediate physical RC safety check
-            if self.args.wait_for_rc:
-                fresh, conn, estop, nav_on, src = self.active_rc_state()
-                if (not fresh) or (not conn) or estop or (not nav_on):
-                    self.get_logger().warn(
-                        f"[SLALOM] 遥控器退出导航档或触发急停 (src={src}, estop={estop}, nav={nav_on})，立即取消导航任务！"
-                    )
-                    self._cancel_goal(active_goal_handle)
-                    _log_evt(f"RC_ABORT src={src} estop={estop} nav={nav_on}")
-                    aborted_by_rc = True
-                    break
-
-            # (b) Timeout check
-            if now - t_dispatch > self.args.timeout:
-                self.get_logger().error(f"[SLALOM] 超过 {self.args.timeout:.0f}s 超时，取消任务！")
-                self._cancel_goal(active_goal_handle)
-                return 2
-
-            # (c) Harvest pending goal send response (in-place preemption on bt_navigator)
-            if pending_send_future is not None and pending_send_future.done():
-                gh = pending_send_future.result()
-                sent_r = pending_range
-                pending_send_future = None
-                pending_range = None
-                if gh is not None and gh.accepted:
-                    active_goal_handle = gh
-                    active_result_future = gh.get_result_async()
-                    active_sent_range = sent_r
-                    reject_retries = 0
-                else:
-                    reject_retries += 1
-                    self.get_logger().warn(
-                        f"[SLALOM] 目标窗口 {sent_r} 被 Nav2 拒绝 (第 {reject_retries}/5 次)..."
-                    )
-                    if reject_retries >= 5:
-                        self.get_logger().error("[SLALOM] Nav2 连续拒绝目标，中止任务！")
-                        final_status = GoalStatus.STATUS_ABORTED
-                        break
-                    next_dispatch_mono = now + 0.4
-
-            # (d) Strictly monotonic waypoint pass-gate check (never skips terminal finish)
-            pose = self.get_map_pose()
-            if pose is not None and idx < last_idx:
-                rx, ry, _ = pose
-                advanced = False
-                while idx < last_idx and waypoint_passed(wps[idx], rx, ry):
-                    passed_wp = wps[idx]
-                    elapsed = now - (t_move_start or t_dispatch)
-                    self.get_logger().info(
-                        f"[SLALOM] 通过 #{idx + 1}/{len(wps)} {passed_wp['name']} "
-                        f"at ({rx:.2f}, {ry:.2f}) | t={elapsed:.2f}s | v={self.odom_speed:.2f} m/s"
-                    )
-                    _log_evt(f"PASS #{idx + 1} {passed_wp['name']} at ({rx:.2f},{ry:.2f}) v={self.odom_speed:.2f}")
-                    idx += 1
-                    cur_win = _desired_win(idx)
-                    abort_retries = 0
-                    advanced = True
-                if advanced and pending_send_future is None:
-                    _dispatch_window(idx, cur_win)
-
-            # (e) Handle active goal completion / transient abort
-            if active_result_future is not None and active_result_future.done():
-                res = active_result_future.result()
-                status = res.status if res is not None else GoalStatus.STATUS_UNKNOWN
-                sent_r = active_sent_range
-                active_goal_handle = None
-                active_result_future = None
-                active_sent_range = None
-
-                # Ignore stale result if a newer preemption goal is in flight or cursor already advanced
-                if pending_send_future is not None or (sent_r is not None and sent_r[0] != idx):
-                    continue
-
-                if status == GoalStatus.STATUS_SUCCEEDED:
-                    # Course complete only when terminal finish was reached (all prior gates passed)
-                    if idx >= last_idx and sent_r is not None and sent_r[1] >= len(wps):
-                        final_status = GoalStatus.STATUS_SUCCEEDED
-                        break
-                    # Early window completion (e.g., robot reached end of short window): advance monotonically
-                    if idx < last_idx:
-                        self.get_logger().info(
-                            f"[SLALOM] 当前窗口完成，推进到 #{idx + 2}/{len(wps)} ({wps[idx + 1]['name']})"
+            try:
+                while rclpy.ok():
+                    rclpy.spin_once(self, timeout_sec=0.01)
+                    now = time.monotonic()
+                    if rc_source is not None:
+                        fresh, conn, estop, enabled, src = self.active_rc_state()
+                        if (
+                            not (fresh and conn and enabled and src == rc_source)
+                            or estop
+                        ):
+                            log.error("[SLALOM] 遥控器断开、换源、急停或退出导航档，取消任务")
+                            return 3
+                    if now - begin > self.args.timeout:
+                        log.error("[SLALOM] 任务超时")
+                        return 2
+                    pose = self.get_map_pose()
+                    if (
+                        pose is None
+                        or not self.motion_fresh()
+                        or (
+                            self.args.wait_for_localization
+                            and self.loc_probe_last_mono
+                            and not self.loc_ready
+                        )
+                    ):
+                        log.error("[SLALOM] 定位、TF 或里程计无效，取消任务")
+                        return 4
+                    rx, ry, yaw = pose
+                    if recheck is not None:
+                        if now - recheck_start > 0.5 or self.odom_speed > 0.2:
+                            log.error("[SLALOM] 停车复查超时或车仍在移动，保持停止")
+                            return 7
+                        if not recheck.done():
+                            continue
+                        reply = recheck.result()
+                        if not reply or not self._restart_clear(reply.map):
+                            log.error("[SLALOM] 车身附近有障碍或代价地图失效，禁止自动重试")
+                            return 7
+                        log.warn(f"[SLALOM] REPLAN 从未通过的 {wps[idx]['name']} 重新规划一次")
+                        goal.poses = build_pose_list(self, wps, idx, len(wps))
+                        handle = pending = result = recheck = None
+                        samples.clear()
+                    if pending is None:
+                        dispatched = now
+                        self.publish_limits()
+                        pending = self.nav_client.send_goal_async(goal)
+                    if handle is None and pending.done():
+                        handle = pending.result()
+                        if not handle or not handle.accepted:
+                            log.error("[SLALOM] Nav2 拒绝本次路线")
+                            return 1
+                        result = handle.get_result_async()
+                    if handle is None and now - dispatched > 2.0:
+                        log.error("[SLALOM] Nav2 未确认请求")
+                        return 1
+                    peak = max(peak, self.odom_speed)
+                    if moving is None and self.odom_speed > 0.08:
+                        moving = now
+                    while idx < last_idx and waypoint_passed(wps[idx], rx, ry):
+                        log.info(
+                            f"[SLALOM] 通过 #{idx+1}/{len(wps)} {wps[idx]['name']} "
+                            f"at ({rx:.2f},{ry:.2f}) t={now-begin:.2f}s v={self.odom_speed:.2f}"
                         )
                         idx += 1
-                        cur_win = _desired_win(idx)
-                        abort_retries = 0
-                        _dispatch_window(idx, cur_win)
-                    else:
-                        final_status = GoalStatus.STATUS_SUCCEEDED
-                        break
-                elif status == GoalStatus.STATUS_CANCELED:
-                    # Usually superseded; if we still have work and nothing pending, re-dispatch
-                    if idx <= last_idx and now >= next_dispatch_mono:
-                        _dispatch_window(idx, cur_win)
-                else:
-                    abort_retries += 1
-                    if abort_retries <= 4:
-                        # Shrink window on retry so ClearancePlanner plans a shorter immediate segment
-                        cur_win = max(1, cur_win - 1)
-                        self.get_logger().warn(
-                            f"[SLALOM] 窗口 {sent_r} 异常结束 (status={status})，"
-                            f"收缩窗口至 {cur_win} 并第 {abort_retries}/4 次重发..."
+                    wp = wps[idx]
+                    dist = math.hypot(rx - wp["x"], ry - wp["y"])
+                    if (
+                        idx < last_idx
+                        and dist > wp["pass_radius"]
+                        and waypoint_passed(wps[idx + 1], rx, ry)
+                    ):
+                        log.error(f"[SLALOM] 漏过 {wp['name']}，终止本轮")
+                        return 5
+                    if now - last_sample >= 0.02:
+                        trace.write(
+                            f"{now-begin:.4f},{rx:.4f},{ry:.4f},{yaw:.4f},{self.odom_speed:.3f},"
+                            f"{idx},{wp['name']},{self.odom_age():.4f},{self.tf_age:.4f},"
+                            f"{self.yaw_rate:.4f},{self.odom_ns},"
+                            + ",".join(
+                                map(
+                                    str,
+                                    (
+                                        *self.measured_xy,
+                                        *self.motion_signals["raw"],
+                                        *self.motion_signals["smooth"],
+                                    ),
+                                )
+                            )
+                            + "\n"
                         )
-                        next_dispatch_mono = now + 0.2
-                    else:
-                        self.get_logger().error(
-                            f"[SLALOM] 连续 {abort_retries} 次规划/跟踪失败 (status={status})，中止任务！"
+                        trace.flush()
+                        samples.append((now, rx, ry, self.odom_speed))
+                        while samples and now - samples[0][0] > 1.5:
+                            samples.popleft()
+                        last_sample = now
+                    if now - last_report >= 1.0:
+                        log.info(
+                            f"[SLALOM] {now-begin:.2f}s {wp['name']} ({rx:.2f},{ry:.2f}) "
+                            f"v={self.odom_speed:.2f} odom_ms={self.odom_age()*1000:.0f} "
+                            f"tf_ms={self.tf_age*1000:.0f}"
                         )
-                        final_status = status
-                        break
-
-            # (f) Delayed retry dispatch (non-blocking so RC check stays 50 Hz)
-            if (
-                pending_send_future is None
-                and active_goal_handle is None
-                and now >= next_dispatch_mono
-            ):
-                _dispatch_window(idx, cur_win)
-            elif (
-                pending_send_future is None
-                and active_sent_range is not None
-                and active_sent_range[0] != idx
-                and now >= next_dispatch_mono
-            ):
-                _dispatch_window(idx, cur_win)
-
-            # (g) Telemetry CSV sample (~15 Hz) & periodic status log
-            if csv_f is not None and pose is not None and (now - last_csv_log) >= 0.065:
-                try:
-                    csv_f.write(f"{now - t_dispatch:.3f},{pose[0]:.4f},{pose[1]:.4f},{pose[2]:.4f},{self.odom_speed:.3f},{idx},{wps[idx]['name']}\n")
-                    csv_f.flush()
-                except Exception:
-                    pass
-                last_csv_log = now
-
-            if now - last_status_log > 1.0:
-                elapsed = now - (t_move_start or t_dispatch)
-                p_str = f"({pose[0]:.2f}, {pose[1]:.2f})" if pose else "(?)"
-                target_wp = wps[idx]
-                d_cur = math.hypot(pose[0] - target_wp["x"], pose[1] - target_wp["y"]) if pose else -1.0
-                self.get_logger().info(
-                    f"[SLALOM] 运行中 {elapsed:5.2f}s | pos={p_str} | v={self.odom_speed:.2f} m/s "
-                    f"(peak={peak_speed:.2f}) | 目标=#{idx + 1}/{len(wps)} {target_wp['name']} (d={d_cur:.2f}m)"
-                )
-                last_status_log = now
-
-        for fobj in (csv_f, evt_f):
-            if fobj is not None:
-                try:
-                    fobj.close()
-                except Exception:
-                    pass
-
-        if aborted_by_rc:
-            return 3
-
-        t_stop_wait = time.monotonic()
-        while rclpy.ok() and self.odom_speed > 0.05 and (time.monotonic() - t_stop_wait) < 2.0:
-            rclpy.spin_once(self, timeout_sec=0.02)
-        t_finish = time.monotonic()
-
-        total_from_move = t_finish - (t_move_start or t_dispatch)
-        total_from_cmd = t_finish - t_dispatch
-        final_pose = self.get_map_pose()
-        fp_str = f"({final_pose[0]:.2f}, {final_pose[1]:.2f})" if final_pose else "(?)"
-
-        if final_status == GoalStatus.STATUS_SUCCEEDED:
-            self.get_logger().info(
-                f"[SLALOM] 绕桩完成！起动→完全停稳耗时: {total_from_move:.2f} s "
-                f"(发令→停稳: {total_from_cmd:.2f} s) | 最高线速度: {peak_speed:.2f} m/s | 终点: {fp_str}"
-            )
-            return 0
-        self.get_logger().error(
-            f"[SLALOM] 绕桩未成功结束 (status={final_status}) | 已耗时 {total_from_move:.2f} s | 位置: {fp_str}"
-        )
-        return 1
+                        last_report = now
+                    if result is None or not result.done():
+                        continue
+                    response = result.result()
+                    if (
+                        response
+                        and response.status == GoalStatus.STATUS_ABORTED
+                        and not retried
+                        and stopped is None
+                        and moving is not None
+                        and now - dispatched >= 5.8
+                        and samples
+                        and now - samples[0][0] > 1.0
+                        and all(
+                            math.hypot(a - rx, b - ry) < 0.09 and v < 0.25
+                            for _, a, b, v in samples
+                        )
+                        and local_grid.service_is_ready()
+                    ):
+                        retried = True
+                        recheck_start = now
+                        recheck = local_grid.call_async(GetCostmap.Request())
+                        continue
+                    if (
+                        not response
+                        or response.status != GoalStatus.STATUS_SUCCEEDED
+                        or idx != last_idx
+                    ):
+                        log.error(f"[SLALOM] 导航结束但未通过全部检查，当前目标 {wp['name']}")
+                        return 1
+                    if stopped is None:
+                        stopped = now
+                        quiet_from = None
+                        settle = deque()
+                    sample_t = self.odom_ns * 1e-9
+                    if not settle or sample_t > settle[-1][0]:
+                        cmd = max(
+                            math.hypot(a, b) for a, b, _ in self.motion_signals.values()
+                        )
+                        settle.append(
+                            (sample_t, rx, ry, *self.measured_xy, self.odom_speed, cmd)
+                        )
+                        while sample_t - settle[0][0] > 0.72:
+                            settle.popleft()
+                    if self.odom_speed <= 0.05:
+                        if quiet_from is None:
+                            quiet_from = self.odom_ns
+                    else:
+                        quiet_from = None
+                    quiet = (
+                        quiet_from is not None
+                        and self.odom_ns - quiet_from >= 200_000_000
+                    )
+                    if (quiet and settle[-1][-1] < 0.01) or stationary_window(settle):
+                        if dist > 0.12 or moving is None:
+                            log.error(f"[SLALOM] 停车未达标，终点误差 {dist:.3f} m")
+                            return 6
+                        mode = "连续低速" if quiet else "位置与速度窗口"
+                        log.info(
+                            f"[SLALOM] 全部通过，起动到确认停稳 {now-moving:.2f} s，"
+                            f"峰值 {peak:.2f} m/s，终点误差 {dist:.3f} m，确认依据 {mode}"
+                        )
+                        return 0
+                    if now - stopped > 2.0:
+                        log.error("[SLALOM] 未能确认停稳")
+                        return 6
+                return 130
+            finally:
+                if rclpy.ok():
+                    if pending is not None and handle is None:
+                        until = time.monotonic() + 1.0
+                        while not pending.done() and time.monotonic() < until:
+                            rclpy.spin_once(self, timeout_sec=0.01)
+                        if pending.done():
+                            handle = pending.result()
+                    if (
+                        handle is not None
+                        and handle.accepted
+                        and (result is None or not result.done())
+                    ):
+                        self._cancel_goal(handle)
+                    self.spin_pub.publish(Float32(data=0.0))
 
 
 def main():
     share_dir = Path(get_package_share_directory("pb2025_nav_bringup"))
-    parser = argparse.ArgumentParser(description="Run RMUL 2027 6m x 1m slalom via RMSim Nav2")
+    parser = argparse.ArgumentParser(
+        description="Run RMUL 2027 6m x 1m slalom via RMSim Nav2"
+    )
     parser.add_argument(
         "--semantics-file",
         default=str(share_dir / "map/reality/slalom_6m_20261222.semantics.yaml"),
@@ -619,15 +765,22 @@ def main():
         help="Optional /cmd_spin rad/s during slalom (default 0.0)",
     )
     parser.add_argument(
-        "--window-size",
-        type=int,
-        default=2,
-        help="Number of lookahead waypoints sent per NavigateThroughPoses rolling window (default 2, avoids >90 deg inward corner cutting)",
+        "--log-dir",
+        default=str(
+            Path.home()
+            / "sentry_ws/log/slalom"
+            / (time.strftime("%Y%m%d_%H%M%S") + f"_{time.time_ns()}")
+        ),
     )
     parser.add_argument("--wait-for-rc", type=_parse_bool, default=True)
     parser.add_argument("--wait-for-localization", type=_parse_bool, default=True)
     parser.add_argument("--timeout", type=float, default=120.0)
     args, ros_args = parser.parse_known_args()
+
+    if not all(
+        map(math.isfinite, (args.speed_limit, args.spin_speed, args.timeout))
+    ) or (args.speed_limit < 0 or args.timeout <= 0):
+        parser.error("Invalid speed, spin or timeout")
 
     rclpy.init(args=ros_args)
     node = SlalomAssessmentRunner(args)
