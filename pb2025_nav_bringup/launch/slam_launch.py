@@ -90,13 +90,13 @@ def generate_launch_description():
 
     declare_initial_pose_x_cmd = DeclareLaunchArgument(
         "initial_pose_x",
-        default_value="0.7",
+        default_value="0.0",
         description="Robot initial x position in the map frame",
     )
 
     declare_initial_pose_y_cmd = DeclareLaunchArgument(
         "initial_pose_y",
-        default_value="0.5",
+        default_value="0.0",
         description="Robot initial y position in the map frame",
     )
 
@@ -146,7 +146,7 @@ def generate_launch_description():
 
     start_sync_slam_toolbox_node = Node(
         package="slam_toolbox",
-        executable="async_slam_toolbox_node",
+        executable="sync_slam_toolbox_node",
         name="slam_toolbox",
         output="screen",
         respawn=use_respawn,

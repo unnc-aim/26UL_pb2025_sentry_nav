@@ -190,9 +190,9 @@ def generate_launch_description():
                     "autostart": autostart,
                     "use_respawn": use_respawn,
                     "params_file": params_file,
-                    "initial_pose_x": initial_pose_x,
-                    "initial_pose_y": initial_pose_y,
-                    "initial_pose_yaw": initial_pose_yaw,
+                    "initial_pose_x": "0.0",
+                    "initial_pose_y": "0.0",
+                    "initial_pose_yaw": "0.0",
                 }.items(),
             ),
             IncludeLaunchDescription(

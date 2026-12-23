@@ -15,6 +15,8 @@
 
 import os
 from datetime import datetime
+from pathlib import Path
+import yaml
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -23,6 +25,7 @@ from launch.actions import (
     GroupAction,
     IncludeLaunchDescription,
     LogInfo,
+    OpaqueFunction,
     SetEnvironmentVariable,
 )
 from launch.conditions import IfCondition, UnlessCondition
@@ -50,6 +53,7 @@ def generate_launch_description():
     auto_local_localization = LaunchConfiguration("auto_local_localization")
     world = LaunchConfiguration("world")
     map_yaml_file = LaunchConfiguration("map")
+    map_semantics_file = LaunchConfiguration("map_semantics_file")
     prior_pcd_file = LaunchConfiguration("prior_pcd_file")
     use_sim_time = LaunchConfiguration("use_sim_time")
     params_file = LaunchConfiguration("params_file")
@@ -124,8 +128,14 @@ def generate_launch_description():
 
     declare_world_cmd = DeclareLaunchArgument(
         "world",
-        default_value="rmul_2024",
-        description="Select world: 'rmul_2024' or 'rmuc_2024' (map file share the same name as the this parameter)",
+        default_value="map_full2",
+        description="Select world name matching map/reality/<world>.yaml (and optional <world>.semantics.yaml)",
+    )
+
+    declare_map_semantics_file_cmd = DeclareLaunchArgument(
+        "map_semantics_file",
+        default_value="",
+        description="Optional per-map semantics YAML; defaults to <map_stem>.semantics.yaml next to map YAML if present",
     )
 
     declare_map_yaml_cmd = DeclareLaunchArgument(
@@ -204,20 +214,20 @@ def generate_launch_description():
 
     declare_initial_pose_x_cmd = DeclareLaunchArgument(
         "initial_pose_x",
-        default_value="-0.83",
-        description="Robot initial x position in the map frame (field_20261217 blue spawn)",
+        default_value="",
+        description="Robot initial x in map frame (empty = auto from <world>.semantics.yaml)",
     )
 
     declare_initial_pose_y_cmd = DeclareLaunchArgument(
         "initial_pose_y",
-        default_value="-1.69",
-        description="Robot initial y position in the map frame (field_20261217 blue spawn)",
+        default_value="",
+        description="Robot initial y in map frame (empty = auto from <world>.semantics.yaml)",
     )
 
     declare_initial_pose_yaw_cmd = DeclareLaunchArgument(
         "initial_pose_yaw",
-        default_value="-1.35",
-        description="Robot initial yaw in the map frame (field_20261217 blue spawn)",
+        default_value="",
+        description="Robot initial yaw in map frame (empty = auto from <world>.semantics.yaml)",
     )
 
     declare_use_referee_color_cmd = DeclareLaunchArgument(
@@ -234,38 +244,38 @@ def generate_launch_description():
 
     declare_red_initial_pose_x_cmd = DeclareLaunchArgument(
         "red_initial_pose_x",
-        default_value="0.25",
-        description="Red team spawn X in map frame (field_20261212 red spawn point)",
+        default_value="",
+        description="Red team spawn X in map frame (empty = auto from <world>.semantics.yaml)",
     )
 
     declare_red_initial_pose_y_cmd = DeclareLaunchArgument(
         "red_initial_pose_y",
-        default_value="0.87",
-        description="Red team spawn Y in map frame (field_20261212 red spawn point)",
+        default_value="",
+        description="Red team spawn Y in map frame (empty = auto from <world>.semantics.yaml)",
     )
 
     declare_red_initial_pose_yaw_cmd = DeclareLaunchArgument(
         "red_initial_pose_yaw",
-        default_value="0.0",
-        description="Red team spawn yaw in map frame",
+        default_value="",
+        description="Red team spawn yaw in map frame (empty = auto from <world>.semantics.yaml)",
     )
 
     declare_blue_initial_pose_x_cmd = DeclareLaunchArgument(
         "blue_initial_pose_x",
-        default_value="-0.83",
-        description="Blue team spawn X in map frame (field_20261217 blue spawn)",
+        default_value="",
+        description="Blue team spawn X in map frame (empty = auto from <world>.semantics.yaml)",
     )
 
     declare_blue_initial_pose_y_cmd = DeclareLaunchArgument(
         "blue_initial_pose_y",
-        default_value="-1.69",
-        description="Blue team spawn Y in map frame (field_20261217 blue spawn)",
+        default_value="",
+        description="Blue team spawn Y in map frame (empty = auto from <world>.semantics.yaml)",
     )
 
     declare_blue_initial_pose_yaw_cmd = DeclareLaunchArgument(
         "blue_initial_pose_yaw",
-        default_value="-1.35",
-        description="Blue team spawn yaw in map frame (field_20261217 blue spawn)",
+        default_value="",
+        description="Blue team spawn yaw in map frame (empty = auto from <world>.semantics.yaml)",
     )
 
     declare_initial_pose_cov_x_cmd = DeclareLaunchArgument(
@@ -324,14 +334,14 @@ def generate_launch_description():
 
     declare_zone_half_x_cmd = DeclareLaunchArgument(
         "zone_half_x",
-        default_value="1.5",
-        description="Half-width X (m) of box starting zone around spawn pose when no JSON file is provided",
+        default_value="",
+        description="Half-width X (m) of box starting zone (empty = auto from <world>.semantics.yaml or 1.5)",
     )
 
     declare_zone_half_y_cmd = DeclareLaunchArgument(
         "zone_half_y",
-        default_value="1.5",
-        description="Half-height Y (m) of box starting zone around spawn pose when no JSON file is provided",
+        default_value="",
+        description="Half-height Y (m) of box starting zone (empty = auto from <world>.semantics.yaml or 1.5)",
     )
 
     ros_log_dir_envvar = SetEnvironmentVariable("ROS_LOG_DIR", log_dir)
@@ -380,119 +390,212 @@ def generate_launch_description():
         }.items(),
     )
 
-    bringup_cmd = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(os.path.join(launch_dir, "bringup_launch.py")),
-        launch_arguments={
-            "namespace": namespace,
-            "slam": slam,
-            "use_amcl": "True",
-            "map": map_yaml_file,
-            "prior_pcd_file": prior_pcd_file,
-            "use_sim_time": use_sim_time,
-            "params_file": params_file,
-            "autostart": autostart,
-            "use_composition": use_composition,
-            "use_respawn": use_respawn,
-            "initial_pose_x": initial_pose_x,
-            "initial_pose_y": initial_pose_y,
-            "initial_pose_yaw": initial_pose_yaw,
-        }.items(),
-    )
+    def _resolve_and_build_nav_actions(context):
+        def _val(cfg):
+            return str(cfg.perform(context)).strip()
 
-    initialize_amcl_cmd = GroupAction(
-        condition=UnlessCondition(slam),
-        actions=[
-            Node(
-                package="pb2025_nav_bringup",
-                executable="amcl_initializer.py",
-                namespace=namespace,
-                condition=IfCondition(
-                    PythonExpression(
-                        [
-                            "'",
-                            auto_local_localization,
-                            "'.lower() == 'true' and '",
-                            auto_global_localization,
-                            "'.lower() != 'true'",
-                        ]
-                    )
+        def _pick(cli_str, fallback_val):
+            return cli_str if cli_str != "" else str(fallback_val)
+
+        map_path = Path(_val(map_yaml_file))
+        explicit_sem = _val(map_semantics_file)
+        if explicit_sem:
+            sem_path = Path(explicit_sem)
+            if not sem_path.is_file():
+                raise FileNotFoundError(f"Specified map_semantics_file not found: {sem_path}")
+        else:
+            candidate = map_path.with_suffix(".semantics.yaml")
+            sem_path = candidate if candidate.is_file() else None
+
+        sem_data = {}
+        if sem_path is not None:
+            loaded = yaml.safe_load(sem_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                sem_data = loaded
+
+        spawns = sem_data.get("spawns", {}) if isinstance(sem_data.get("spawns"), dict) else {}
+        red_cfg = spawns.get("red", {}) if isinstance(spawns.get("red"), dict) else {}
+        blue_cfg = spawns.get("blue", {}) if isinstance(spawns.get("blue"), dict) else {}
+        default_team = str(sem_data.get("default_team", "blue")).strip().lower()
+        default_cfg = red_cfg if default_team == "red" else blue_cfg
+
+        # Fallback defaults match map_full2 blue spawn when no semantics file exists
+        fb_blue = {"x": -0.50, "y": 0.91, "yaw": 0.05, "zone_half_x": 1.5, "zone_half_y": 1.5}
+        fb_red = {"x": 0.0, "y": 0.0, "yaw": 0.0, "zone_half_x": 1.5, "zone_half_y": 1.5}
+        fb_def = fb_red if default_team == "red" else fb_blue
+
+        res_red_x = _pick(_val(red_initial_pose_x), red_cfg.get("x", fb_red["x"]))
+        res_red_y = _pick(_val(red_initial_pose_y), red_cfg.get("y", fb_red["y"]))
+        res_red_yaw = _pick(_val(red_initial_pose_yaw), red_cfg.get("yaw", fb_red["yaw"]))
+
+        res_blue_x = _pick(_val(blue_initial_pose_x), blue_cfg.get("x", fb_blue["x"]))
+        res_blue_y = _pick(_val(blue_initial_pose_y), blue_cfg.get("y", fb_blue["y"]))
+        res_blue_yaw = _pick(_val(blue_initial_pose_yaw), blue_cfg.get("yaw", fb_blue["yaw"]))
+
+        res_init_x = _pick(_val(initial_pose_x), default_cfg.get("x", fb_def["x"]))
+        res_init_y = _pick(_val(initial_pose_y), default_cfg.get("y", fb_def["y"]))
+        res_init_yaw = _pick(_val(initial_pose_yaw), default_cfg.get("yaw", fb_def["yaw"]))
+
+        cli_zhx = _val(zone_half_x)
+        cli_zhy = _val(zone_half_y)
+        res_zhx = _pick(cli_zhx, default_cfg.get("zone_half_x", sem_data.get("zone_half_x", 1.5)))
+        res_zhy = _pick(cli_zhy, default_cfg.get("zone_half_y", sem_data.get("zone_half_y", 1.5)))
+        res_red_zhx = _pick(cli_zhx, red_cfg.get("zone_half_x", res_zhx))
+        res_red_zhy = _pick(cli_zhy, red_cfg.get("zone_half_y", res_zhy))
+        res_blue_zhx = _pick(cli_zhx, blue_cfg.get("zone_half_x", res_zhx))
+        res_blue_zhy = _pick(cli_zhy, blue_cfg.get("zone_half_y", res_zhy))
+
+        res_zones_file = _val(starting_zones_file)
+        if not res_zones_file:
+            sem_zones = str(sem_data.get("starting_zones_file", "")).strip()
+            if sem_zones:
+                zp = Path(sem_zones)
+                if not zp.is_absolute():
+                    zp = map_path.parent / zp
+                res_zones_file = str(zp)
+            else:
+                auto_zones = map_path.with_suffix(".starting_zones.json")
+                if auto_zones.is_file():
+                    res_zones_file = str(auto_zones)
+
+        sem_source = str(sem_path) if sem_path is not None else "builtin fallback"
+        sem_log = LogInfo(
+            condition=UnlessCondition(slam),
+            msg=(
+                f"[NAV] Map semantics ({sem_source}): default({default_team})="
+                f"({res_init_x}, {res_init_y}, yaw={res_init_yaw}), "
+                f"blue=({res_blue_x}, {res_blue_y}, yaw={res_blue_yaw}), "
+                f"red=({res_red_x}, {res_red_y}, yaw={res_red_yaw}), "
+                f"zone_half=({res_zhx}, {res_zhy})"
+                + (f", starting_zones_file={res_zones_file}" if res_zones_file else "")
+            )
+        )
+
+        bringup_cmd = IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(launch_dir, "bringup_launch.py")),
+            launch_arguments={
+                "namespace": namespace,
+                "slam": slam,
+                "use_amcl": "True",
+                "map": map_yaml_file,
+                "prior_pcd_file": prior_pcd_file,
+                "use_sim_time": use_sim_time,
+                "params_file": params_file,
+                "autostart": autostart,
+                "use_composition": use_composition,
+                "use_respawn": use_respawn,
+                "initial_pose_x": res_init_x,
+                "initial_pose_y": res_init_y,
+                "initial_pose_yaw": res_init_yaw,
+            }.items(),
+        )
+
+        initialize_amcl_cmd = GroupAction(
+            condition=UnlessCondition(slam),
+            actions=[
+                Node(
+                    package="pb2025_nav_bringup",
+                    executable="amcl_initializer.py",
+                    namespace=namespace,
+                    condition=IfCondition(
+                        PythonExpression(
+                            [
+                                "'",
+                                auto_local_localization,
+                                "'.lower() == 'true' and '",
+                                auto_global_localization,
+                                "'.lower() != 'true'",
+                            ]
+                        )
+                    ),
+                    arguments=[
+                        "--initial-x",
+                        res_init_x,
+                        "--initial-y",
+                        res_init_y,
+                        "--initial-yaw",
+                        res_init_yaw,
+                        "--use-referee-color",
+                        use_referee_color,
+                        "--referee-color-topic",
+                        referee_color_topic,
+                        "--red-initial-x",
+                        res_red_x,
+                        "--red-initial-y",
+                        res_red_y,
+                        "--red-initial-yaw",
+                        res_red_yaw,
+                        "--blue-initial-x",
+                        res_blue_x,
+                        "--blue-initial-y",
+                        res_blue_y,
+                        "--blue-initial-yaw",
+                        res_blue_yaw,
+                        "--cov-x",
+                        initial_pose_cov_x,
+                        "--cov-y",
+                        initial_pose_cov_y,
+                        "--cov-yaw",
+                        initial_pose_cov_yaw,
+                        "--gimbal-scan",
+                        init_gimbal_scan,
+                        "--gimbal-scan-yaw-vel",
+                        init_gimbal_scan_yaw_vel,
+                        "--nomotion-interval",
+                        init_nomotion_interval,
+                        "--seconds",
+                        init_timeout_seconds,
+                        "--localizer-backend",
+                        localizer_backend,
+                        "--starting-zones-file",
+                        res_zones_file,
+                        "--zone-half-x",
+                        res_zhx,
+                        "--zone-half-y",
+                        res_zhy,
+                        "--red-zone-half-x",
+                        res_red_zhx,
+                        "--red-zone-half-y",
+                        res_red_zhy,
+                        "--blue-zone-half-x",
+                        res_blue_zhx,
+                        "--blue-zone-half-y",
+                        res_blue_zhy,
+                        "--output",
+                        PathJoinSubstitution([log_dir, "localization.json"]),
+                    ],
+                    parameters=[{"use_sim_time": use_sim_time}],
+                    remappings=[("/tf", "tf"), ("/tf_static", "tf_static")],
+                    output="screen",
                 ),
-                arguments=[
-                    "--initial-x",
-                    initial_pose_x,
-                    "--initial-y",
-                    initial_pose_y,
-                    "--initial-yaw",
-                    initial_pose_yaw,
-                    "--use-referee-color",
-                    use_referee_color,
-                    "--referee-color-topic",
-                    referee_color_topic,
-                    "--red-initial-x",
-                    red_initial_pose_x,
-                    "--red-initial-y",
-                    red_initial_pose_y,
-                    "--red-initial-yaw",
-                    red_initial_pose_yaw,
-                    "--blue-initial-x",
-                    blue_initial_pose_x,
-                    "--blue-initial-y",
-                    blue_initial_pose_y,
-                    "--blue-initial-yaw",
-                    blue_initial_pose_yaw,
-                    "--cov-x",
-                    initial_pose_cov_x,
-                    "--cov-y",
-                    initial_pose_cov_y,
-                    "--cov-yaw",
-                    initial_pose_cov_yaw,
-                    "--gimbal-scan",
-                    init_gimbal_scan,
-                    "--gimbal-scan-yaw-vel",
-                    init_gimbal_scan_yaw_vel,
-                    "--nomotion-interval",
-                    init_nomotion_interval,
-                    "--seconds",
-                    init_timeout_seconds,
-                    "--localizer-backend",
-                    localizer_backend,
-                    "--starting-zones-file",
-                    starting_zones_file,
-                    "--zone-half-x",
-                    zone_half_x,
-                    "--zone-half-y",
-                    zone_half_y,
-                    "--output",
-                    PathJoinSubstitution([log_dir, "localization.json"]),
-                ],
-                parameters=[{"use_sim_time": use_sim_time}],
-                remappings=[("/tf", "tf"), ("/tf_static", "tf_static")],
-                output="screen",
-            ),
-            Node(
-                package="pb2025_nav_bringup",
-                executable="amcl_initializer.py",
-                namespace=namespace,
-                condition=IfCondition(auto_global_localization),
-                arguments=[
-                    "--globalize",
-                    "--gimbal-scan",
-                    init_gimbal_scan,
-                    "--gimbal-scan-yaw-vel",
-                    init_gimbal_scan_yaw_vel,
-                    "--nomotion-interval",
-                    init_nomotion_interval,
-                    "--seconds",
-                    init_timeout_seconds,
-                    "--output",
-                    PathJoinSubstitution([log_dir, "localization.json"]),
-                ],
-                parameters=[{"use_sim_time": use_sim_time}],
-                remappings=[("/tf", "tf"), ("/tf_static", "tf_static")],
-                output="screen",
-            ),
-        ],
-    )
+                Node(
+                    package="pb2025_nav_bringup",
+                    executable="amcl_initializer.py",
+                    namespace=namespace,
+                    condition=IfCondition(auto_global_localization),
+                    arguments=[
+                        "--globalize",
+                        "--gimbal-scan",
+                        init_gimbal_scan,
+                        "--gimbal-scan-yaw-vel",
+                        init_gimbal_scan_yaw_vel,
+                        "--nomotion-interval",
+                        init_nomotion_interval,
+                        "--seconds",
+                        init_timeout_seconds,
+                        "--output",
+                        PathJoinSubstitution([log_dir, "localization.json"]),
+                    ],
+                    parameters=[{"use_sim_time": use_sim_time}],
+                    remappings=[("/tf", "tf"), ("/tf_static", "tf_static")],
+                    output="screen",
+                ),
+            ],
+        )
+
+        return [sem_log, bringup_cmd, initialize_amcl_cmd]
+
+    resolve_and_launch_nav_cmd = OpaqueFunction(function=_resolve_and_build_nav_actions)
 
     joy_teleop_cmd = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(launch_dir, "joy_teleop_launch.py")),
@@ -512,6 +615,7 @@ def generate_launch_description():
     ld.add_action(declare_auto_local_localization_cmd)
     ld.add_action(declare_world_cmd)
     ld.add_action(declare_map_yaml_cmd)
+    ld.add_action(declare_map_semantics_file_cmd)
     ld.add_action(declare_prior_pcd_file_cmd)
     ld.add_action(declare_use_sim_time_cmd)
     ld.add_action(declare_params_file_cmd)
@@ -550,8 +654,7 @@ def generate_launch_description():
     # Add the actions to launch all of the navigation nodes
     ld.add_action(start_robot_state_publisher_cmd)
     ld.add_action(start_livox_ros_driver2_node)
-    ld.add_action(bringup_cmd)
-    ld.add_action(initialize_amcl_cmd)
+    ld.add_action(resolve_and_launch_nav_cmd)
     ld.add_action(joy_teleop_cmd)
     ld.add_action(rviz_cmd)
 

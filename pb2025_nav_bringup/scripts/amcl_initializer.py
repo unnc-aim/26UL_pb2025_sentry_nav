@@ -157,21 +157,21 @@ def main():
                         help='Interval in seconds between request_nomotion_update calls (default 0.15)')
     parser.add_argument('--globalize', action='store_true',
                         help='Opt-in full-map global localization instead of local spawn-pose seeding')
-    parser.add_argument('--initial-x', type=float, default=-0.83)
-    parser.add_argument('--initial-y', type=float, default=-1.69)
-    parser.add_argument('--initial-yaw', type=float, default=-1.35)
+    parser.add_argument('--initial-x', type=float, default=-0.50)
+    parser.add_argument('--initial-y', type=float, default=0.91)
+    parser.add_argument('--initial-yaw', type=float, default=0.05)
     parser.add_argument('--use-referee-color', type=_parse_bool, default=False,
                         help='Select red/blue spawn prior from /referee/parsed/common/self_color (True/False)')
     parser.add_argument('--referee-color-topic', type=str, default='/referee/parsed/common/self_color',
                         help='Referee SelfColor topic name (BEST_EFFORT QoS)')
     parser.add_argument('--referee-color-timeout', type=float, default=2.5,
                         help='Extra seconds to wait for RED/BLUE color after AMCL is ready before falling back')
-    parser.add_argument('--red-initial-x', type=float, default=0.25)
-    parser.add_argument('--red-initial-y', type=float, default=0.87)
+    parser.add_argument('--red-initial-x', type=float, default=0.0)
+    parser.add_argument('--red-initial-y', type=float, default=0.0)
     parser.add_argument('--red-initial-yaw', type=float, default=0.0)
-    parser.add_argument('--blue-initial-x', type=float, default=-0.83)
-    parser.add_argument('--blue-initial-y', type=float, default=-1.69)
-    parser.add_argument('--blue-initial-yaw', type=float, default=-1.35)
+    parser.add_argument('--blue-initial-x', type=float, default=-0.50)
+    parser.add_argument('--blue-initial-y', type=float, default=0.91)
+    parser.add_argument('--blue-initial-yaw', type=float, default=0.05)
     parser.add_argument('--cov-x', type=float, default=0.25,
                         help='Initial X variance in m^2 (default 0.25 -> std 0.5m)')
     parser.add_argument('--cov-y', type=float, default=0.25,
@@ -197,6 +197,14 @@ def main():
                         help='Half-size X (m) of box starting zone around spawn pose when no JSON file is set')
     parser.add_argument('--zone-half-y', type=float, default=1.5,
                         help='Half-size Y (m) of box starting zone around spawn pose when no JSON file is set')
+    parser.add_argument('--red-zone-half-x', type=float, default=None,
+                        help='Optional Red-side box half-size X (m); falls back to --zone-half-x')
+    parser.add_argument('--red-zone-half-y', type=float, default=None,
+                        help='Optional Red-side box half-size Y (m); falls back to --zone-half-y')
+    parser.add_argument('--blue-zone-half-x', type=float, default=None,
+                        help='Optional Blue-side box half-size X (m); falls back to --zone-half-x')
+    parser.add_argument('--blue-zone-half-y', type=float, default=None,
+                        help='Optional Blue-side box half-size Y (m); falls back to --zone-half-y')
     parser.add_argument('--correlative-timeout', type=float, default=8.0,
                         help='Max seconds to wait for correlative_2d multi-frame consensus before fallback')
     parser.add_argument('--correlative-frames', type=int, default=3,
@@ -409,8 +417,20 @@ def main():
                         zone_side = selected_team if selected_team in ('red', 'blue') else 'red'
                         zone = StartingZoneSpec.from_json_file(args.starting_zones_file, zone_side)
                     else:
-                        hx = max(0.5, float(args.zone_half_x))
-                        hy = max(0.5, float(args.zone_half_y))
+                        raw_hx = args.zone_half_x
+                        raw_hy = args.zone_half_y
+                        if selected_team == 'red':
+                            if args.red_zone_half_x is not None:
+                                raw_hx = args.red_zone_half_x
+                            if args.red_zone_half_y is not None:
+                                raw_hy = args.red_zone_half_y
+                        elif selected_team == 'blue':
+                            if args.blue_zone_half_x is not None:
+                                raw_hx = args.blue_zone_half_x
+                            if args.blue_zone_half_y is not None:
+                                raw_hy = args.blue_zone_half_y
+                        hx = max(0.5, float(raw_hx))
+                        hy = max(0.5, float(raw_hy))
                         zone = StartingZoneSpec(
                             map_id='runtime_box',
                             side=selected_team,
