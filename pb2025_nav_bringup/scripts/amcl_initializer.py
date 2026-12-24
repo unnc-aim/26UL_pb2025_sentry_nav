@@ -13,6 +13,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 from starting_zone_localizer import (
     ColdStartConsensus,
+                        wrap_angle,
     OccupancyGridMap,
     StartingZoneSpec,
     create_starting_zone_localizer,
@@ -147,6 +148,16 @@ def pose_status(pose, scan, now, initialized_at):
     return accepted, dict(pose=[p.x, p.y, yaw(q)], covariance=covariance,
                          pose_age_s=now - stamp, scan_age_s=now - scan_stamp,
                          pose_scan_offset_s=stamp - scan_stamp)
+
+
+
+def drain_callbacks(node, first_timeout=0.05, max_extra=128):
+    rclpy.spin_once(node, timeout_sec=first_timeout)
+    deadline = time.monotonic() + 0.02
+    for _ in range(max_extra):
+        if time.monotonic() >= deadline:
+            break
+        rclpy.spin_once(node, timeout_sec=0.0)
 
 
 def main():
@@ -312,7 +323,11 @@ def main():
         temporary = args.output.with_suffix('.tmp')
         temporary.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
         temporary.replace(args.output)
-        publisher.publish(Bool(data=row['candidate_stable']))
+        try:
+            if rclpy.ok():
+                publisher.publish(Bool(data=row['candidate_stable']))
+        except Exception:
+            pass
 
     def response(future, seconds=5):
         until = time.monotonic() + seconds
@@ -333,6 +348,7 @@ def main():
             if not -.05 <= age <= .75:
                 raise ValueError(f'TF {parent}/{child} age {age:.3f} s')
 
+    matched_stamp = None
     failed = False
     converged_row = None
     try:
@@ -429,30 +445,39 @@ def main():
                     solved_est = None
                     next_corr_scan_pub = 0.0
                     corr_scan_period = 1.0 / args.gimbal_scan_hz
+                    last_odom_yaw = None
+                    last_matched_sc_stamp = None
                     while rclpy.ok() and time.monotonic() < corr_deadline:
-                        rclpy.spin_once(node, timeout_sec=.05)
+                        drain_callbacks(node, first_timeout=0.05)
                         steady_now = time.monotonic()
-                        if gimbal_scan_pub is not None and steady_now >= next_corr_scan_pub:
-                            gimbal_scan_pub.publish(build_gimbal_scan_msg(
-                                node.get_clock().now().to_msg(),
-                                yaw_vel=args.gimbal_scan_yaw_vel,
-                                pitch_vel=0.0,
-                                yaw_min=args.gimbal_yaw_min,
-                                yaw_max=args.gimbal_yaw_max,
-                            ))
-                            report['gimbal_scan_frames_sent'] += 1
-                            next_corr_scan_pub = steady_now + corr_scan_period
                         if not scans:
                             continue
                         sc = scans[-1]
-                        sc_stamp = (sc.header.stamp.sec, sc.header.stamp.nanosec)
-                        if sc_stamp == last_scan_stamp:
+                        ts = Time.from_msg(sc.header.stamp)
+                        sc_age = (node.get_clock().now().nanoseconds - ts.nanoseconds) * 1.e-9
+                        if sc.header.frame_id != 'base_footprint' or not -0.05 <= sc_age <= 0.50:
+                            consensus.reset()
                             continue
-                        last_scan_stamp = sc_stamp
+                        if last_scan_stamp is not None:
+                            delta = ts.nanoseconds - last_scan_stamp
+                            if delta <= 0:
+                                continue
+                            if delta > 1000000000:
+                                consensus.reset()
+                        try:
+                            tf = buffer.lookup_transform('odom', 'base_footprint', ts)
+                        except Exception:
+                            continue
+                        odom_yaw = yaw(tf.transform.rotation)
+                        last_scan_stamp = ts.nanoseconds
                         ready, est = consensus.observe_scan(
-                            sc.ranges, sc.angle_min, sc.angle_increment, sc.range_min, sc.range_max
+                            sc.ranges, sc.angle_min, sc.angle_increment, sc.range_min, sc.range_max,
+                            odom_yaw=odom_yaw,
                         )
+                        last_odom_yaw = odom_yaw
+                        last_matched_sc_stamp = sc.header.stamp
                         if ready:
+                            matched_stamp = sc.header.stamp
                             solved_est = est
                             break
                     if solved_est is not None:
@@ -480,7 +505,13 @@ def main():
                           consensus.last_estimate.score >= 0.68 and
                           consensus.last_estimate.flip180_margin >= 0.10):
                         est = consensus.last_estimate
-                        seed_x, seed_y, seed_yaw = est.x, est.y, est.yaw
+                        # Restore map->base_footprint yaw from map->odom estimate using matched scan odom_yaw
+                        restored_yaw = (
+                            wrap_angle(est.yaw + last_odom_yaw)
+                            if last_odom_yaw is not None else est.yaw
+                        )
+                        seed_x, seed_y, seed_yaw = est.x, est.y, restored_yaw
+                        matched_stamp = last_matched_sc_stamp
                         seed_cov_x, seed_cov_y, seed_cov_yaw = 0.16, 0.16, 0.10
                         report['correlative_2d'] = {
                             'accepted': True,
@@ -528,8 +559,33 @@ def main():
             sub_wait_until = time.monotonic() + 3.0
             while rclpy.ok() and initialpose_pub.get_subscription_count() == 0 and time.monotonic() < sub_wait_until:
                 rclpy.spin_once(node, timeout_sec=.05)
-            # Use zero stamp (latest available TF) so AMCL never drops /initialpose due to TF lag
+            # Propagate spin-aware matched pose forward to latest odom->base_footprint TF
+            # so AMCL receives the exact current yaw even while chassis is spinning at 4+ rad/s.
             stamp = Time().to_msg()
+            if matched_stamp is not None:
+                drain_callbacks(node, first_timeout=0.02)
+                try:
+                    tf_match = buffer.lookup_transform('odom', 'base_footprint', Time.from_msg(matched_stamp))
+                    tf_latest = buffer.lookup_transform('odom', 'base_footprint', Time())
+                    yaw_m = yaw(tf_match.transform.rotation)
+                    yaw_l = yaw(tf_latest.transform.rotation)
+                    # T_map_odom = T_map_base(match) * inv(T_odom_base(match))
+                    map_odom_yaw = wrap_angle(seed_yaw - yaw_m)
+                    dx_odom = tf_latest.transform.translation.x - tf_match.transform.translation.x
+                    dy_odom = tf_latest.transform.translation.y - tf_match.transform.translation.y
+                    c_mo, s_mo = math.cos(map_odom_yaw), math.sin(map_odom_yaw)
+                    seed_x = seed_x + c_mo * dx_odom - s_mo * dy_odom
+                    seed_y = seed_y + s_mo * dx_odom + c_mo * dy_odom
+                    seed_yaw = wrap_angle(map_odom_yaw + yaw_l)
+                    stamp = tf_latest.header.stamp
+                    report['initial_pose_prior']['x'] = seed_x
+                    report['initial_pose_prior']['y'] = seed_y
+                    report['initial_pose_prior']['yaw'] = seed_yaw
+                    report['initial_pose_prior']['propagated_dyaw_deg'] = round(
+                        math.degrees(wrap_angle(yaw_l - yaw_m)), 2
+                    )
+                except Exception as exc:
+                    node.get_logger().warn(f'spin forward propagation skipped ({exc}); using raw match')
             prior_msg = build_initial_pose_msg(
                 stamp, seed_x, seed_y, seed_yaw,
                 seed_cov_x, seed_cov_y, seed_cov_yaw,
@@ -544,7 +600,7 @@ def main():
         scan_period = 1.0 / args.gimbal_scan_hz
         pending_update = None
         while rclpy.ok() and time.monotonic() < end:
-            rclpy.spin_once(node, timeout_sec=.05)
+            drain_callbacks(node, first_timeout=0.05)
             steady_now = time.monotonic()
             if gimbal_scan_pub is not None and steady_now >= next_scan_pub:
                 gimbal_scan_pub.publish(build_gimbal_scan_msg(

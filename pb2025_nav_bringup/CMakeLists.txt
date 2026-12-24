@@ -6,6 +6,7 @@ find_package(ament_cmake_auto REQUIRED)
 install(PROGRAMS
   scripts/amcl_initializer.py
   scripts/starting_zone_localizer.py
+  scripts/run_slalom_minco.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

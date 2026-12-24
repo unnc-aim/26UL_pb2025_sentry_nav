@@ -54,6 +54,8 @@ def generate_launch_description():
     initial_pose_x = LaunchConfiguration("initial_pose_x")
     initial_pose_y = LaunchConfiguration("initial_pose_y")
     initial_pose_yaw = LaunchConfiguration("initial_pose_yaw")
+    use_collision_guard = LaunchConfiguration("use_collision_guard")
+    collision_guard_params_file = LaunchConfiguration("collision_guard_params_file")
 
     # Create our own temporary YAML files that include substitutions
     param_substitutions = {"use_sim_time": use_sim_time, "yaml_filename": map_yaml_file}
@@ -136,6 +138,20 @@ def generate_launch_description():
         description="Whether to use composed bringup",
     )
 
+    declare_use_collision_guard_cmd = DeclareLaunchArgument(
+        "use_collision_guard",
+        default_value="False",
+        description="Enable safety_scan + collision_monitor + BrakingGuard",
+    )
+
+    declare_collision_guard_params_file_cmd = DeclareLaunchArgument(
+        "collision_guard_params_file",
+        default_value=os.path.join(
+            bringup_dir, "config", "reality", "collision_guard.yaml"
+        ),
+        description="Parameter overlay for collision guard chain",
+    )
+
     declare_use_respawn_cmd = DeclareLaunchArgument(
         "use_respawn",
         default_value="False",
@@ -211,6 +227,8 @@ def generate_launch_description():
                     "use_composition": use_composition,
                     "use_respawn": use_respawn,
                     "container_name": "nav2_container",
+                    "use_collision_guard": use_collision_guard,
+                    "collision_guard_params_file": collision_guard_params_file,
                     "initial_pose_x": initial_pose_x,
                     "initial_pose_y": initial_pose_y,
                     "initial_pose_yaw": initial_pose_yaw,
@@ -255,6 +273,8 @@ def generate_launch_description():
     ld.add_action(declare_initial_pose_x_cmd)
     ld.add_action(declare_initial_pose_y_cmd)
     ld.add_action(declare_initial_pose_yaw_cmd)
+    ld.add_action(declare_use_collision_guard_cmd)
+    ld.add_action(declare_collision_guard_params_file_cmd)
 
     # Add the actions to launch all of the navigation nodes
     ld.add_action(bringup_cmd_group)

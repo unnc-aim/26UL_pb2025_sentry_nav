@@ -1,0 +1,67 @@
+# Real-robot collision guard overlay (enabled only when use_collision_guard:=True).
+# Aligned to actual sentry footprint_radius = 0.32 m (BodyStop 0.35 m, Approach 0.36 m).
+# Tiered defense-in-depth for 4.5 m/s cruise:
+#   1) MincoMpc smooth swept-footprint speed scaling (local_costmap, reaction=0.15s, braking=5.5)
+#   2) collision_monitor Approach (0.80s smooth slowdown) + BodyStop (0.35m hard stop)
+#   3) BrakingGuard last-resort airbag (visibility=3.2m, margin=0.08m, braking=5.0, reaction=0.16s -> 4.843m/s cap)
+safety_scan:
+  ros__parameters:
+    use_sim_time: False
+    target_frame: gimbal_yaw_fake
+    transform_tolerance: 0.05
+    min_height: -0.5
+    max_height: 2.0
+    min_intensity: 0.10
+    max_intensity: 2.0
+    angle_min: -3.141592653589793
+    angle_max: 3.141592653589793
+    angle_increment: 0.008726646259971648
+    scan_time: 0.05
+    range_min: 0.20
+    range_max: 8.0
+    use_inf: true
+
+collision_monitor:
+  ros__parameters:
+    use_sim_time: False
+    base_frame_id: gimbal_yaw_fake
+    odom_frame_id: odom
+    cmd_vel_in_topic: cmd_vel_nav2_result
+    cmd_vel_out_topic: cmd_vel_monitored
+    transform_tolerance: 0.05
+    source_timeout: 0.15
+    base_shift_correction: false
+    stop_pub_timeout: 1.0
+    polygons: ["BodyStop", "Approach"]
+    BodyStop:
+      type: "circle"
+      action_type: "stop"
+      radius: 0.35
+      max_points: 1
+      visualize: false
+    Approach:
+      type: "circle"
+      action_type: "approach"
+      radius: 0.36
+      max_points: 1
+      time_before_collision: 0.95
+      simulation_time_step: 0.02
+      visualize: false
+    observation_sources: ["terrain_scan"]
+    terrain_scan:
+      type: "scan"
+      topic: "safety_scan"
+      enabled: true
+
+fake_vel_transform:
+  ros__parameters:
+    input_cmd_vel_topic: "cmd_vel_monitored"
+    guard:
+      enabled: true
+      radius: 0.32
+      margin: 0.08
+      braking: 5.0
+      reaction: 0.16
+      visibility: 3.2
+      max_age: 0.15
+      release_scans: 2

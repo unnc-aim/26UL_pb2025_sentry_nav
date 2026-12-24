@@ -17,27 +17,28 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, SetEnvironmentVariable
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, SetEnvironmentVariable
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import LoadComposableNodes, Node
 from launch_ros.descriptions import ComposableNode, ParameterFile
 from nav2_common.launch import RewrittenYaml
 
 
-def generate_launch_description():
-    # Get the launch directory
-    bringup_dir = get_package_share_directory("pb2025_nav_bringup")
-
+def _launch_setup(context, *args, **kwargs):
     namespace = LaunchConfiguration("namespace")
     use_sim_time = LaunchConfiguration("use_sim_time")
     autostart = LaunchConfiguration("autostart")
     params_file = LaunchConfiguration("params_file")
-    use_composition = LaunchConfiguration("use_composition")
+    use_composition = IfCondition(LaunchConfiguration("use_composition")).evaluate(context)
     container_name = LaunchConfiguration("container_name")
     container_name_full = (namespace, "/", container_name)
     use_respawn = LaunchConfiguration("use_respawn")
     log_level = LaunchConfiguration("log_level")
+    use_collision_guard = IfCondition(
+        LaunchConfiguration("use_collision_guard")
+    ).evaluate(context)
+    collision_guard_params_file = LaunchConfiguration("collision_guard_params_file")
 
     lifecycle_nodes = [
         "controller_server",
@@ -48,10 +49,10 @@ def generate_launch_description():
         "waypoint_follower",
         "velocity_smoother",
     ]
+    if use_collision_guard:
+        lifecycle_nodes.append("collision_monitor")
 
-    # Create our own temporary YAML files that include substitutions
     param_substitutions = {"use_sim_time": use_sim_time, "autostart": autostart}
-
     configured_params = ParameterFile(
         RewrittenYaml(
             source_file=params_file,
@@ -62,192 +63,184 @@ def generate_launch_description():
         allow_substs=True,
     )
 
-    stdout_linebuf_envvar = SetEnvironmentVariable(
-        "RCUTILS_LOGGING_BUFFERED_STREAM", "1"
-    )
+    fake_vel_params = [configured_params]
+    configured_guard_params = None
+    if use_collision_guard:
+        configured_guard_params = ParameterFile(
+            RewrittenYaml(
+                source_file=collision_guard_params_file,
+                root_key=namespace,
+                param_rewrites={"use_sim_time": use_sim_time},
+                convert_types=True,
+            ),
+            allow_substs=True,
+        )
+        fake_vel_params = [configured_params, configured_guard_params]
 
-    colorized_output_envvar = SetEnvironmentVariable("RCUTILS_COLORIZED_OUTPUT", "1")
-
-    declare_namespace_cmd = DeclareLaunchArgument(
-        "namespace", default_value="", description="Top-level namespace"
-    )
-
-    declare_use_sim_time_cmd = DeclareLaunchArgument(
-        "use_sim_time",
-        default_value="false",
-        description="Use simulation (Gazebo) clock if true",
-    )
-
-    declare_params_file_cmd = DeclareLaunchArgument(
-        "params_file",
-        default_value=os.path.join(
-            bringup_dir, "config", "simulation", "nav2_params.yaml"
+    actions = [
+        Node(
+            package="terrain_analysis",
+            executable="terrainAnalysis",
+            name="terrain_analysis",
+            output="screen",
+            respawn=use_respawn,
+            respawn_delay=2.0,
+            arguments=["--ros-args", "--log-level", log_level],
+            parameters=[configured_params],
         ),
-        description="Full path to the ROS2 parameters file to use for all launched nodes",
-    )
+        Node(
+            package="terrain_analysis_ext",
+            executable="terrainAnalysisExt",
+            name="terrain_analysis_ext",
+            output="screen",
+            respawn=use_respawn,
+            respawn_delay=2.0,
+            arguments=["--ros-args", "--log-level", log_level],
+            parameters=[configured_params],
+        ),
+    ]
 
-    declare_autostart_cmd = DeclareLaunchArgument(
-        "autostart",
-        default_value="true",
-        description="Automatically startup the nav2 stack",
-    )
+    if use_collision_guard:
+        actions.append(
+            Node(
+                package="pointcloud_to_laserscan",
+                executable="pointcloud_to_laserscan_node",
+                name="safety_scan",
+                output="screen",
+                respawn=use_respawn,
+                respawn_delay=2.0,
+                arguments=["--ros-args", "--log-level", log_level],
+                parameters=[configured_guard_params],
+                remappings=[("cloud_in", "terrain_map"), ("scan", "safety_scan")],
+            )
+        )
 
-    declare_use_composition_cmd = DeclareLaunchArgument(
-        "use_composition",
-        default_value="False",
-        description="Use composed bringup if True",
-    )
-
-    declare_container_name_cmd = DeclareLaunchArgument(
-        "container_name",
-        default_value="nav2_container",
-        description="the name of container that nodes will load in if use composition",
-    )
-
-    declare_use_respawn_cmd = DeclareLaunchArgument(
-        "use_respawn",
-        default_value="False",
-        description="Whether to respawn if a node crashes. Applied when composition is disabled.",
-    )
-
-    declare_log_level_cmd = DeclareLaunchArgument(
-        "log_level", default_value="info", description="log level"
-    )
-
-    start_terrain_analysis_cmd = Node(
-        package="terrain_analysis",
-        executable="terrainAnalysis",
-        name="terrain_analysis",
-        output="screen",
-        respawn=use_respawn,
-        respawn_delay=2.0,
-        arguments=["--ros-args", "--log-level", log_level],
-        parameters=[configured_params],
-    )
-
-    start_terrain_analysis_ext_cmd = Node(
-        package="terrain_analysis_ext",
-        executable="terrainAnalysisExt",
-        name="terrain_analysis_ext",
-        output="screen",
-        respawn=use_respawn,
-        respawn_delay=2.0,
-        arguments=["--ros-args", "--log-level", log_level],
-        parameters=[configured_params],
-    )
-
-    load_nodes = GroupAction(
-        condition=IfCondition(PythonExpression(["not ", use_composition])),
-        actions=[
-            Node(
-                package="loam_interface",
-                executable="loam_interface_node",
-                name="loam_interface",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-            ),
-            Node(
-                package="sensor_scan_generation",
-                executable="sensor_scan_generation_node",
-                name="sensor_scan_generation",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-            ),
-            Node(
-                package="fake_vel_transform",
-                executable="fake_vel_transform_node",
-                name="fake_vel_transform",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-            ),
-            Node(
-                package="nav2_controller",
-                executable="controller_server",
-                name="controller_server",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-                remappings=[("cmd_vel", "cmd_vel_controller")],
-            ),
-            Node(
-                package="nav2_smoother",
-                executable="smoother_server",
-                name="smoother_server",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-            ),
-            Node(
-                package="nav2_planner",
-                executable="planner_server",
-                name="planner_server",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-            ),
-            Node(
-                package="nav2_behaviors",
-                executable="behavior_server",
-                name="behavior_server",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-                remappings=[("cmd_vel", "cmd_vel_nav2_result")],
-            ),
-            Node(
-                package="nav2_bt_navigator",
-                executable="bt_navigator",
-                name="bt_navigator",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-                remappings=[
-                    ("cmd_vel", "cmd_vel_nav2_result"),  # remap output
-                ],
-            ),
-            Node(
-                package="nav2_waypoint_follower",
-                executable="waypoint_follower",
-                name="waypoint_follower",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-            ),
-            Node(
-                package="nav2_velocity_smoother",
-                executable="velocity_smoother",
-                name="velocity_smoother",
-                output="screen",
-                respawn=use_respawn,
-                respawn_delay=2.0,
-                parameters=[configured_params],
-                arguments=["--ros-args", "--log-level", log_level],
-                remappings=[
-                    ("cmd_vel", "cmd_vel_controller"),  # remap input
-                    ("cmd_vel_smoothed", "cmd_vel_nav2_result"),  # remap output
-                ],
-            ),
+    if not use_composition:
+        actions.extend(
+            [
+                Node(
+                    package="loam_interface",
+                    executable="loam_interface_node",
+                    name="loam_interface",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_params],
+                    arguments=["--ros-args", "--log-level", log_level],
+                ),
+                Node(
+                    package="sensor_scan_generation",
+                    executable="sensor_scan_generation_node",
+                    name="sensor_scan_generation",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_params],
+                    arguments=["--ros-args", "--log-level", log_level],
+                ),
+                Node(
+                    package="fake_vel_transform",
+                    executable="fake_vel_transform_node",
+                    name="fake_vel_transform",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=fake_vel_params,
+                    arguments=["--ros-args", "--log-level", log_level],
+                ),
+                Node(
+                    package="nav2_controller",
+                    executable="controller_server",
+                    name="controller_server",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_params],
+                    arguments=["--ros-args", "--log-level", log_level],
+                    remappings=[("cmd_vel", "cmd_vel_controller")],
+                ),
+                Node(
+                    package="nav2_smoother",
+                    executable="smoother_server",
+                    name="smoother_server",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_params],
+                    arguments=["--ros-args", "--log-level", log_level],
+                ),
+                Node(
+                    package="nav2_planner",
+                    executable="planner_server",
+                    name="planner_server",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_params],
+                    arguments=["--ros-args", "--log-level", log_level],
+                ),
+                Node(
+                    package="nav2_behaviors",
+                    executable="behavior_server",
+                    name="behavior_server",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_params],
+                    arguments=["--ros-args", "--log-level", log_level],
+                    remappings=[("cmd_vel", "cmd_vel_nav2_result")],
+                ),
+                Node(
+                    package="nav2_bt_navigator",
+                    executable="bt_navigator",
+                    name="bt_navigator",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_params],
+                    arguments=["--ros-args", "--log-level", log_level],
+                    remappings=[("cmd_vel", "cmd_vel_nav2_result")],
+                ),
+                Node(
+                    package="nav2_waypoint_follower",
+                    executable="waypoint_follower",
+                    name="waypoint_follower",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_params],
+                    arguments=["--ros-args", "--log-level", log_level],
+                ),
+                Node(
+                    package="nav2_velocity_smoother",
+                    executable="velocity_smoother",
+                    name="velocity_smoother",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_params],
+                    arguments=["--ros-args", "--log-level", log_level],
+                    remappings=[
+                        ("cmd_vel", "cmd_vel_controller"),
+                        ("cmd_vel_smoothed", "cmd_vel_nav2_result"),
+                    ],
+                ),
+            ]
+        )
+        if use_collision_guard:
+            actions.append(
+                Node(
+                    package="nav2_collision_monitor",
+                    executable="collision_monitor",
+                    name="collision_monitor",
+                    output="screen",
+                    respawn=use_respawn,
+                    respawn_delay=2.0,
+                    parameters=[configured_guard_params],
+                    arguments=["--ros-args", "--log-level", log_level],
+                )
+            )
+        actions.append(
             Node(
                 package="nav2_lifecycle_manager",
                 executable="lifecycle_manager",
@@ -259,14 +252,10 @@ def generate_launch_description():
                     {"autostart": autostart},
                     {"node_names": lifecycle_nodes},
                 ],
-            ),
-        ],
-    )
-
-    load_composable_nodes = LoadComposableNodes(
-        condition=IfCondition(use_composition),
-        target_container=container_name_full,
-        composable_node_descriptions=[
+            )
+        )
+    else:
+        composable_nodes = [
             ComposableNode(
                 package="loam_interface",
                 plugin="loam_interface::LoamInterfaceNode",
@@ -283,7 +272,7 @@ def generate_launch_description():
                 package="fake_vel_transform",
                 plugin="fake_vel_transform::FakeVelTransform",
                 name="fake_vel_transform",
-                parameters=[configured_params],
+                parameters=fake_vel_params,
             ),
             ComposableNode(
                 package="nav2_controller",
@@ -309,9 +298,7 @@ def generate_launch_description():
                 plugin="behavior_server::BehaviorServer",
                 name="behavior_server",
                 parameters=[configured_params],
-                remappings=[
-                    ("cmd_vel", "cmd_vel_nav2_result"),  # remap output
-                ],
+                remappings=[("cmd_vel", "cmd_vel_nav2_result")],
             ),
             ComposableNode(
                 package="nav2_bt_navigator",
@@ -331,10 +318,21 @@ def generate_launch_description():
                 name="velocity_smoother",
                 parameters=[configured_params],
                 remappings=[
-                    ("cmd_vel", "cmd_vel_controller"),  # remap input
-                    ("cmd_vel_smoothed", "cmd_vel_nav2_result"),  # remap output
+                    ("cmd_vel", "cmd_vel_controller"),
+                    ("cmd_vel_smoothed", "cmd_vel_nav2_result"),
                 ],
             ),
+        ]
+        if use_collision_guard:
+            composable_nodes.append(
+                ComposableNode(
+                    package="nav2_collision_monitor",
+                    plugin="nav2_collision_monitor::CollisionMonitor",
+                    name="collision_monitor",
+                    parameters=[configured_guard_params],
+                )
+            )
+        composable_nodes.append(
             ComposableNode(
                 package="nav2_lifecycle_manager",
                 plugin="nav2_lifecycle_manager::LifecycleManager",
@@ -346,30 +344,93 @@ def generate_launch_description():
                         "node_names": lifecycle_nodes,
                     }
                 ],
-            ),
-        ],
-    )
+            )
+        )
+        actions.append(
+            LoadComposableNodes(
+                target_container=container_name_full,
+                composable_node_descriptions=composable_nodes,
+            )
+        )
 
-    # Create the launch description and populate
+    return actions
+
+
+def generate_launch_description():
+    bringup_dir = get_package_share_directory("pb2025_nav_bringup")
+
     ld = LaunchDescription()
-
-    # Set environment variables
-    ld.add_action(stdout_linebuf_envvar)
-    ld.add_action(colorized_output_envvar)
-
-    # Declare the launch options
-    ld.add_action(declare_namespace_cmd)
-    ld.add_action(declare_use_sim_time_cmd)
-    ld.add_action(declare_params_file_cmd)
-    ld.add_action(declare_autostart_cmd)
-    ld.add_action(declare_use_composition_cmd)
-    ld.add_action(declare_container_name_cmd)
-    ld.add_action(declare_use_respawn_cmd)
-    ld.add_action(declare_log_level_cmd)
-    # Add the actions to launch all of the navigation nodes
-    ld.add_action(start_terrain_analysis_cmd)
-    ld.add_action(start_terrain_analysis_ext_cmd)
-    ld.add_action(load_nodes)
-    ld.add_action(load_composable_nodes)
-
+    ld.add_action(SetEnvironmentVariable("RCUTILS_LOGGING_BUFFERED_STREAM", "1"))
+    ld.add_action(SetEnvironmentVariable("RCUTILS_COLORIZED_OUTPUT", "1"))
+    ld.add_action(
+        DeclareLaunchArgument(
+            "namespace", default_value="", description="Top-level namespace"
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            "use_sim_time",
+            default_value="false",
+            description="Use simulation (Gazebo) clock if true",
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            "params_file",
+            default_value=os.path.join(
+                bringup_dir, "config", "simulation", "nav2_params.yaml"
+            ),
+            description="Full path to the ROS2 parameters file to use for all launched nodes",
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            "autostart",
+            default_value="true",
+            description="Automatically startup the nav2 stack",
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            "use_composition",
+            default_value="False",
+            description="Use composed bringup if True",
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            "container_name",
+            default_value="nav2_container",
+            description="the name of container that nodes will load in if use composition",
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            "use_respawn",
+            default_value="False",
+            description="Whether to respawn if a node crashes. Applied when composition is disabled.",
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            "log_level", default_value="info", description="log level"
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            "use_collision_guard",
+            default_value="False",
+            description="Enable safety_scan + nav2_collision_monitor + fake_vel_transform BrakingGuard",
+        )
+    )
+    ld.add_action(
+        DeclareLaunchArgument(
+            "collision_guard_params_file",
+            default_value=os.path.join(
+                bringup_dir, "config", "reality", "collision_guard.yaml"
+            ),
+            description="Parameter overlay for safety_scan, collision_monitor, and BrakingGuard",
+        )
+    )
+    ld.add_action(OpaqueFunction(function=_launch_setup))
     return ld
