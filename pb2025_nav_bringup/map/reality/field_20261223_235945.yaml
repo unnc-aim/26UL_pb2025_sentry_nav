@@ -1,0 +1,10 @@
+image: field_20261223_235945.pgm
+mode: trinary
+resolution: 0.05
+origin:
+- -17.689206991887236
+- -9.789441191540773
+- 0.0
+negate: 0
+occupied_thresh: 0.65
+free_thresh: 0.15

@@ -11,6 +11,7 @@ import time
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+from field_alignment import compose, inv, planar, delta, FrameAlignedMatcher
 from starting_zone_localizer import (
     ColdStartConsensus,
     OccupancyGridMap,
@@ -241,14 +242,33 @@ def main():
     node = rclpy.create_node('acceptance_localization_probe')
     scans, poses, maps = deque(maxlen=200), deque(maxlen=100), deque(maxlen=1)
     node.create_subscription(PoseWithCovarianceStamped, 'amcl_pose', poses.append, 10)
-    node.create_subscription(LaserScan, 'obstacle_scan', scans.append, qos_profile_sensor_data)
+    node.create_subscription(LaserScan, 'obstacle_scan', scans.append,
+        QoSProfile(depth=1,reliability=ReliabilityPolicy.BEST_EFFORT))
+    state={'stable':False,'at':0.0}
+    def on_stationary(msg):
+        state.update(stable=msg.data,at=time.monotonic())
+    node.create_subscription(Bool,'field/start_stationary',on_stationary,1)
+    def held():return state['stable'] and time.monotonic()-state['at']<.5
+    if not args.starting_zones_file or args.globalize or args.localizer_backend != 'correlative_2d':
+        raise RuntimeError('Expected a field start zone and local scan matching')
+    def odom_at(stamp):
+        return planar(buffer.lookup_transform('odom','base_footprint',Time.from_msg(stamp)))
+    def fresh_tf():
+        tf=buffer.lookup_transform('odom','base_footprint',Time())
+        age=(node.get_clock().now().nanoseconds - Time.from_msg(tf.header.stamp).nanoseconds)*1e-9
+        if not -.05<=age<.2:raise ValueError("No fresh base transform")
+        return tf
+    def pump(seconds=.04):
+        end=time.monotonic()+seconds
+        while rclpy.ok() and time.monotonic()<end:rclpy.spin_once(node,timeout_sec=.005)
+
     node.create_subscription(OccupancyGrid, 'map', maps.append,
                              QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
     buffer = Buffer()
     listener = TransformListener(buffer, node)
     publisher = node.create_publisher(Bool, 'acceptance/localization_ready', 1)
     initialpose_pub = node.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
-    gimbal_scan_enabled = bool(args.gimbal_scan and args.gimbal_scan_yaw_vel > 0.0 and GimbalCmd is not None)
+    gimbal_scan_enabled = False
     gimbal_scan_pub = None
     if gimbal_scan_enabled:
         gimbal_scan_qos = QoSProfile(
@@ -443,37 +463,46 @@ def main():
                             footprint_radius_m=0.30,
                         )
                     localizer = create_starting_zone_localizer('correlative_2d', grid_map, zone)
-                    consensus = ColdStartConsensus(localizer, required_frames=max(1, args.correlative_frames))
-                    corr_deadline = time.monotonic() + max(1.0, args.correlative_timeout)
-                    last_scan_stamp = None
-                    solved_est = None
-                    next_corr_scan_pub = 0.0
-                    corr_scan_period = 1.0 / args.gimbal_scan_hz
-                    while rclpy.ok() and time.monotonic() < corr_deadline:
-                        rclpy.spin_once(node, timeout_sec=.05)
-                        steady_now = time.monotonic()
-                        if gimbal_scan_pub is not None and steady_now >= next_corr_scan_pub:
-                            gimbal_scan_pub.publish(build_gimbal_scan_msg(
-                                node.get_clock().now().to_msg(),
-                                yaw_vel=args.gimbal_scan_yaw_vel,
-                                pitch_vel=0.0,
-                                yaw_min=args.gimbal_yaw_min,
-                                yaw_max=args.gimbal_yaw_max,
-                            ))
-                            report['gimbal_scan_frames_sent'] += 1
-                            next_corr_scan_pub = steady_now + corr_scan_period
-                        if not scans:
+                    matcher=FrameAlignedMatcher(localizer)
+                    consensus=ColdStartConsensus(matcher,required_frames=max(3,args.correlative_frames))
+                    node.get_logger().info("Waiting for NDJ up/middle and stationary chassis before matching")
+                    save(dict(time=time.time(),candidate_stable=False,reason='waiting_for_stationary_nav'))
+                    while rclpy.ok() and not held():
+                        rclpy.spin_once(node,timeout_sec=.04)
+                    scans.clear()
+                    corr_deadline=time.monotonic()+max(8.,args.correlative_timeout)
+                    last_scan_stamp=None
+                    solved_est=None
+                    report["scan_matches"]=[]
+                    while rclpy.ok() and time.monotonic()<corr_deadline:
+                        rclpy.spin_once(node,timeout_sec=.01)
+                        if not held():
+                            consensus.reset()
+                            matcher.origin=None
+                            scans.clear()
                             continue
-                        sc = scans[-1]
-                        sc_stamp = (sc.header.stamp.sec, sc.header.stamp.nanosec)
-                        if sc_stamp == last_scan_stamp:
+                        if not scans:continue
+                        sc=scans[-1]
+                        sc_stamp=Time.from_msg(sc.header.stamp).nanoseconds
+                        sc_age=(node.get_clock().now().nanoseconds-sc_stamp)*1e-9
+                        if (sc.header.frame_id!='base_footprint' or not -.05<=sc_age<.24
+                            or last_scan_stamp is not None and sc_stamp<=last_scan_stamp):
                             continue
-                        last_scan_stamp = sc_stamp
-                        ready, est = consensus.observe_scan(
-                            sc.ranges, sc.angle_min, sc.angle_increment, sc.range_min, sc.range_max
-                        )
+                        try:obs_odom=odom_at(sc.header.stamp)
+                        except Exception:continue
+                        matcher.observe_at(obs_odom)
+                        last_scan_stamp=sc_stamp
+                        ready,est=consensus.observe_scan(sc.ranges,sc.angle_min,sc.angle_increment,sc.range_min,sc.range_max)
+                        report["scan_matches"].append(dict(stamp_ns=sc_stamp,age_s=sc_age,odom=obs_odom,
+                           match=[est.x,est.y,est.yaw],score=est.score,accepted=bool(est.accepted)))
+                        pump()
+                        if not held():
+                            matcher.origin=None
+                            consensus.reset()
+                            continue
                         if ready:
-                            solved_est = est
+                            solved_est=est
+                            map_from_odom=matcher.map_to_odom(est)
                             break
                     if solved_est is not None:
                         seed_x, seed_y, seed_yaw = solved_est.x, solved_est.y, solved_est.yaw
@@ -496,42 +525,13 @@ def main():
                             f'score={solved_est.score:.3f} flip180_margin={solved_est.flip180_margin:.3f} '
                             f'in {solved_est.solve_ms:.1f} ms ({consensus.attempts} scans)'
                         )
-                    elif (consensus.last_estimate is not None and
-                          consensus.last_estimate.score >= 0.68 and
-                          consensus.last_estimate.flip180_margin >= 0.10):
-                        est = consensus.last_estimate
-                        seed_x, seed_y, seed_yaw = est.x, est.y, est.yaw
-                        seed_cov_x, seed_cov_y, seed_cov_yaw = 0.16, 0.16, 0.10
-                        report['correlative_2d'] = {
-                            'accepted': True,
-                            'x': est.x,
-                            'y': est.y,
-                            'yaw': est.yaw,
-                            'score': est.score,
-                            'peak_margin': est.peak_margin,
-                            'flip180_margin': est.flip180_margin,
-                            'valid_beams': est.valid_beams,
-                            'solve_ms': est.solve_ms,
-                            'attempts': consensus.attempts,
-                            'reason': f'high_score_soft_seed:{est.reason}',
-                        }
-                        node.get_logger().info(
-                            f'correlative_2d soft-seeded ({seed_x:.2f}, {seed_y:.2f}, {math.degrees(seed_yaw):.1f} deg) '
-                            f'score={est.score:.3f} flip180_margin={est.flip180_margin:.3f} ({est.reason})'
-                        )
                     else:
-                        last_reason = consensus.last_estimate.reason if consensus.last_estimate else 'no_scan'
-                        report['correlative_2d'] = {
-                            'accepted': False,
-                            'attempts': consensus.attempts,
-                            'reason': f'fallback_gaussian_prior:{last_reason}',
-                        }
-                        node.get_logger().warn(
-                            f'correlative_2d did not reach consensus ({last_reason}); falling back to Gaussian prior'
-                        )
+                        raise RuntimeError("No three-scan consensus while stationary")
                 except Exception as exc:
-                    report['correlative_2d'] = {'accepted': False, 'reason': f'error_fallback:{exc}'}
-                    node.get_logger().warn(f'correlative_2d init error ({exc}); falling back to Gaussian prior')
+                    report["correlative_2d"]={"accepted":False,"reason":str(exc)}
+                    raise RuntimeError(f"No verified scan alignment: {exc}") from exc
+            if not zone.contains_footprint(seed_x,seed_y):
+                raise RuntimeError("Outside verified start side")
 
             report['initial_pose_prior'] = {
                 'team': selected_team,
@@ -548,8 +548,14 @@ def main():
             sub_wait_until = time.monotonic() + 3.0
             while rclpy.ok() and initialpose_pub.get_subscription_count() == 0 and time.monotonic() < sub_wait_until:
                 rclpy.spin_once(node, timeout_sec=.05)
-            # Use zero stamp (latest available TF) so AMCL never drops /initialpose due to TF lag
-            stamp = Time().to_msg()
+            pump()
+            tf_now=fresh_tf()
+            stamp=tf_now.header.stamp
+            seed_x,seed_y,seed_yaw=compose(map_from_odom,planar(tf_now))
+            if not held() or not zone.contains_footprint(seed_x,seed_y):
+                raise RuntimeError("Moved before AMCL seed")
+            report["alignment"]={"map_from_odom":map_from_odom,"seed":[seed_x,seed_y,seed_yaw],
+                "seed_stamp_ns":Time.from_msg(stamp).nanoseconds}
             prior_msg = build_initial_pose_msg(
                 stamp, seed_x, seed_y, seed_yaw,
                 seed_cov_x, seed_cov_y, seed_cov_yaw,
@@ -594,6 +600,14 @@ def main():
                 good, values = pose_status(*pair, now, initialized_at)
                 row.update(values)
                 fresh_transforms(True)
+                expect=compose(map_from_odom,odom_at(pair[0].header.stamp))
+                xy,angle=delta(expect,values['pose'])
+                now_tf=buffer.lookup_transform('map','base_footprint',Time())
+                tx,ta=delta(compose(map_from_odom,odom_at(now_tf.header.stamp)),planar(now_tf))
+                row.update(xy_residual_m=xy,yaw_residual_rad=angle,tf_residual_m=tx,tf_residual_rad=ta)
+                good=good and held() and max(xy,tx)<=.18 and max(angle,ta)<=math.radians(8.) and zone.contains_footprint(*values['pose'][:2])
+                if not good:row['reason']='Waiting for stationary AMCL / matched scan / TF agreement'
+
                 stable_since = (steady_now if stable_since is None else stable_since) if good else None
                 row['candidate_stable'] = stable_since is not None and steady_now - stable_since >= args.stable_seconds
             except Exception as exc:

@@ -24,6 +24,8 @@
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>example_interfaces</exec_depend>
   <exec_depend>rmsim_motion_trace</exec_depend>
+  <exec_depend>custom_msgs</exec_depend>
+  <exec_depend>universal_controller</exec_depend>
   <exec_depend>sensor_scan_generation</exec_depend>
   <exec_depend>nav2_msgs</exec_depend>
   <exec_depend>python3-yaml</exec_depend>

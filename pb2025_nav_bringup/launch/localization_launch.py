@@ -69,8 +69,8 @@ def launch_localization(context):
         init_yaw = float(LaunchConfiguration("initial_pose_yaw").perform(context))
         localizer_params.append(
             {
-                "set_initial_pose": True,
-                "always_reset_initial_pose": False,
+                "set_initial_pose": False,
+                "always_reset_initial_pose": True,
                 "initial_pose": {
                     "x": init_x,
                     "y": init_y,

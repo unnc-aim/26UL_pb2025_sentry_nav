@@ -41,3 +41,15 @@ done
 ## 版本管理
 
 本轮主仓库、导航仓库及 pb_omni_pid_pursuit_controller 子模块分别保留 `codex/navigation-parameters-20261216-base`，工作分支是 `codex/navigation-parameters-20261216`。本次未安装到原运行目录。需要恢复源码时，在上述三个仓库确认无新增冲突后，先切换主仓库，再依次切换导航仓库和该控制器子模块到同名基线分支，pb_nav2_plugins 保持 f1eca50 不变。不要递归重置整个工作区。日志和依赖基线的增量备份保存在上述 run 目录。
+
+## 2026-12-24 P5 完整形态绕桩迭代与实车验收
+
+在 2026-12-16 比赛导航参数及 P4 连续跟踪基线上，结合 `field_20261223_235945` 四桩蛇形实车录波数据完成 P5 迭代并合入 `feat/rmsim-nav`（地图、34 个连续航点与 `4.5 m/s` 上限均保持原样，不加人工引导线、不额外限速）：
+
+- **实车响应标定与分离建模**：基于 `motion.csv` 轮速/舵角/里程计对齐拟合，实车过弯舵向等效滞后约 `30 ms`、驱动轮速响应约 `150–190 ms`。在 `PredictivePursuit` 中拆分为 `servoStep` 双滞后模型（`command_response_s: 0.16`、`steer_response_s: 0.035`、`drive_response_s: 0.185`、`steer_rate_rad_s: 9.5`，舵向按 mod π 最短转角、反向切轮速符号），并在滚动候选评分中加入基于障碍栅格边界的软净空惩罚（`clearance_cost: 85.0`），提前拉大过弯净空而不改变硬扫掠碰撞阈值。
+- **贴桩脱困恢复（`ClearanceRecovery` + `ClearanceDeparture`）**：仅当车已停稳（`≥ 0.50 s`、`v ≤ 0.13 m/s`）、硬包络（`nominal = 0.30 m`）未侵入任何 254/255 栅格且存在净空严格单调递增至 `≥ c.radius + 0.175 m` 的直线脱离走廊时，才以最高 `0.23 m/s` 缓慢脱离；未知栅格 `255` 永不豁免，中途超限/失速/卡顿（`dt > 0.12 s`）即锁死零速。同时修复了外接正 16 边形经 `margin` 半平面外扩后顶点半径（`0.3324 m`）超出欧氏豁免上界（`0.3260 m`）导致的分离中途误阻断，以及非恢复态目标切换大 `dt` 误报问题。
+- **发车方向与定位门控（`rm_slalom_assessment_launch.py` / `run_slalom_assessment.py` / `amcl_initializer.py` / `field_alignment.py`）**：准备期间由 runner 接管 `/cmd_vel`（Nav2 输出改走 `field/velocity_candidate`）持续发零速并停用自动云台扫描，防止回落遥控小陀螺；要求底盘静止 `≥ 0.6 s`、三帧激光里程计对齐且 AMCL 稳定收敛、起跑区内 NDJ 遥控【左上+右中】稳定 `0.3 s` 后自动发车；中途断连、急停、换源、撤档或丢里程计立即取消。
+- **配套底盘修复（`chassis_controllers`）**：`lk_full_wheel_chassis_controller.cpp` 修正 4 轮编码器取模前 `int16_t` 溢出为 `int32_t`（4,232 帧实车回放越界由 `996 → 0`）。
+- **验证结果**：
+  - 隔离闭环（`ROS_LOCALHOST_ONLY=1`）：C++ 单测 `test_predictive` / `swept_footprint` 全过；同条件校准响应对比 P5 较 P4 快 `0.50 s`（`18.18 s` vs `18.68 s`，峰值 `4.03 m/s`，最小净空 `0.452 m`，0 HOLD、0 自交）；`gap = 0.309 / 0.314 m` 完整触发 `SEPARATE -> SEPARATE complete` 并跑完全程，`0.282 / 0.298 m` 严格拒绝分离，动态障碍墙/中止/丢里程计/撤档全部通过。
+  - 实车连续 3 趟全程验证（`20261224_012306`、`023322`、`024151`）：34 航点全部一次通过，无擦桩、未触发贴桩恢复；轮速起步至进入终点 `0.30 m` 约 `18.09–18.45 s`（至 Nav2 `Reached the goal!` `0.08 m` 约 `19.40–19.87 s`），峰值速度 `3.94–4.03 m/s`，终点误差 `0.059–0.097 m`，四桩最小中心净空 `0.362–0.533 m`。

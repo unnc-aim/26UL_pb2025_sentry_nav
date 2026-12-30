@@ -8,7 +8,14 @@ import sys
 import time
 import yaml
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from starting_zone_localizer import StartingZoneSpec
+from field_alignment import planar, stationary, delta
+from geometry_msgs.msg import TwistStamped
 from action_msgs.msg import GoalStatus
+from custom_msgs.msg import ReadDJIRC
 from ament_index_python.packages import get_package_share_directory
 from example_interfaces.msg import Float32
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
@@ -145,6 +152,12 @@ def stationary_window(samples):
     )
 
 
+def approach_skip(wps, pose):
+    if len(wps) < 2 or wps[0]["name"] != "approach_SE" or wps[1]["name"] != "SE_1":
+        return 0
+    return int(pose[1] <= wps[0]["y"])
+
+
 class SlalomAssessmentRunner(Node):
     def __init__(self, args):
         super().__init__("rmul_slalom_assessment_runner")
@@ -187,6 +200,14 @@ class SlalomAssessmentRunner(Node):
         self.odom_stamp_mono = 0.0
         self.rc_inputs = {}
         self.rc_stamps = {}
+        self.ndj_switches = None
+        self.ndj_seen_at = 0.0
+        self.create_subscription(
+            ReadDJIRC,
+            "/ecat/sn4653115/app1/read",
+            self._ndj_switch,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT),
+        )
 
         self.create_subscription(
             Bool, "acceptance/localization_ready", self._cb_loc_ready, 10
@@ -212,6 +233,111 @@ class SlalomAssessmentRunner(Node):
                     lambda msg, s=src_name: self._cb_rc(s, msg),
                     qos_profile_sensor_data,
                 )
+
+        # Only this relay owns /cmd_vel. Until a verified goal is accepted
+        # the Hub gets a fresh zero instead of falling back to NDJ spin.
+        self.drive_enabled = False
+        self.released_at = 0
+        self.last_forwarded = 0.0
+        self.static_poses = deque()
+        self.still = False
+        self.still_pub = self.create_publisher(Bool, "field/start_stationary", 1)
+        self.velocity_out = self.create_publisher(TwistStamped, "cmd_vel", 1)
+        self.create_subscription(
+            TwistStamped, "field/velocity_candidate", self._relay, 1
+        )
+        self.create_timer(0.025, self._guard_tick)
+        self.get_logger().info("[FIELD] 等待左上右中；定位和等待发车期间保持零底盘指令")
+
+    def _stop(self):
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "gimbal_yaw"
+        self.velocity_out.publish(msg)
+
+    def _selected(self):
+        fresh, conn, estop, enabled, source = self.active_rc_state()
+        return fresh and conn and not estop and enabled and source == "ndj"
+
+    def _guard_tick(self):
+        now = time.monotonic()
+        if self.drive_enabled:
+            if (
+                not self._selected()
+                or not self.motion_fresh()
+                or not self.loc_ready
+                or now - self.last_forwarded > 0.08
+            ):
+                self._stop()
+            return
+        self._stop()
+        try:
+            if (
+                not self.motion_fresh()
+                or not self._selected()
+                or self.odom_speed > 0.25
+            ):
+                raise ValueError("not stationary or not selected")
+            tf = self.tf_buffer.lookup_transform("odom", "base_footprint", Time())
+            t = Time.from_msg(tf.header.stamp).nanoseconds
+            if not -0.05 <= (self.get_clock().now().nanoseconds - t) * 1.0e-9 < 0.20:
+                raise ValueError("stale base")
+            sample = (t * 1.0e-9, planar(tf))
+            if not self.static_poses or sample[0] > self.static_poses[-1][0]:
+                self.static_poses.append(sample)
+            while self.static_poses and sample[0] - self.static_poses[0][0] > 0.8:
+                self.static_poses.popleft()
+        except Exception:
+            self.static_poses.clear()
+        self.still = stationary(self.static_poses)
+        self.still_pub.publish(Bool(data=self.still))
+
+    def _relay(self, msg):
+        t = Time.from_msg(msg.header.stamp).nanoseconds
+        age = (self.get_clock().now().nanoseconds - t) * 1.0e-9
+        v = msg.twist
+        if (
+            not self.drive_enabled
+            or not self._selected()
+            or not self.motion_fresh()
+            or not self.loc_ready
+            or self.get_map_pose() is None
+            or msg.header.frame_id != "gimbal_yaw"
+            or t < self.released_at
+            or not -0.01 <= age < 0.10
+            or not math.isfinite(v.linear.x + v.linear.y + v.angular.z)
+            or abs(v.angular.z) > 1.0e-5
+        ):
+            self._stop()
+            return
+        self.velocity_out.publish(msg)
+        self.last_forwarded = time.monotonic()
+
+    def _disarm(self):
+        self.drive_enabled = False
+        self.still = False
+        self.static_poses.clear()
+        if rclpy.ok():
+            self._stop()
+
+    def wait_until_manual(self):
+        self._disarm()
+        if not rclpy.ok():
+            return
+        warned = False
+        while rclpy.ok():
+            raw = self.ndj_switches
+            if (
+                raw is None
+                or raw.online != 1
+                or raw.left_switch != 1
+                or time.monotonic() - self.ndj_seen_at > 0.2
+            ):
+                break
+            if not warned:
+                self.get_logger().info("[FIELD] 任务结束，保持零速。左拨杆回中或急停后退出")
+                warned = True
+            rclpy.spin_once(self, timeout_sec=0.02)
 
     def _cmd_sample(self, label, msg):
         self.motion_signals[label] = (
@@ -314,22 +440,43 @@ class SlalomAssessmentRunner(Node):
             return False
         return fut.result().current_state.id == State.PRIMARY_STATE_ACTIVE
 
-    def is_localized(self) -> bool:
-        pose = self.get_map_pose()
-        if pose is None or not self.motion_fresh():
+    def _ndj_switch(self, msg):
+        # NDJInterpreter maps raw 1 to UP and raw 3 to MID.
+        self.ndj_switches = msg
+        self.ndj_seen_at = time.monotonic()
+
+    def switch_permitted(self):
+        raw = self.ndj_switches
+        if raw is None or time.monotonic() - self.ndj_seen_at >= 0.20:
             return False
-        if self.loc_probe_last_mono:
-            return self.loc_ready
-        now = time.monotonic()
-        if (
-            (now - self.start_mono) >= 3.0
-            and self.amcl_cov is not None
-            and (now - self.amcl_stamp_mono) < 5.0
-        ):
-            cx, cy, cyaw = self.amcl_cov
-            if 0 <= cx < 0.08 and 0 <= cy < 0.08 and 0 <= cyaw < 0.12:
-                return True
-        return False
+        age = (
+            self.get_clock().now().nanoseconds
+            - Time.from_msg(raw.header.stamp).nanoseconds
+        ) * 1e-9
+        return (
+            raw.online == 1
+            and -0.05 <= age < 0.20
+            and raw.left_switch == 1
+            and raw.right_switch == 3
+        )
+
+    def is_localized(self) -> bool:
+        # Only accept the explicit, scan-checked AMCL initialization event.
+        # An old pose or a low covariance alone may not arm this task.
+        return bool(
+            self.loc_probe_last_mono
+            and self.loc_ready
+            and self.get_map_pose() is not None
+            and self.motion_fresh()
+        )
+
+    def in_start_side(self):
+        pose = self.get_map_pose()
+        return (
+            pose is not None
+            and all(math.isfinite(q) for q in pose)
+            and self.start_zone.contains_footprint(pose[0], pose[1])
+        )
 
     def active_rc_state(self):
         """Return (fresh, connected, estop, nav_enabled, source_name)."""
@@ -351,7 +498,9 @@ class SlalomAssessmentRunner(Node):
                     True,
                     True,
                     bool(msg.emergency_stop),
-                    bool(msg.navigation_enabled),
+                    bool(msg.navigation_enabled)
+                    and src == "ndj"
+                    and self.switch_permitted(),
                     src,
                 )
         return False, False, True, False, "none"
@@ -382,8 +531,45 @@ class SlalomAssessmentRunner(Node):
         except Exception:
             pass
 
+    def _startup_status(self):
+        raw = self.ndj_switches
+        if raw is None or time.monotonic() - self.ndj_seen_at >= .20 or raw.online != 1:
+            return "[FIELD] 等待 NDJ 遥控器连接或刷新，请保持车辆静止"
+        names = {1: "上", 3: "中", 2: "下"}
+        gear = f"左{names.get(raw.left_switch, '?')}右{names.get(raw.right_switch, '?')}"
+        if raw.left_switch != 1 or raw.right_switch != 3:
+            return (f"[FIELD] 当前{gear}，未发车。确认场地安全后拨左上右中，"
+                    "保持静止，重定位成功后会自动发车")
+        if not self._selected():
+            return f"[FIELD] 当前{gear}，等待遥控器仲裁确认导航档，请检查急停、连接和控制源"
+        if not self.motion_fresh():
+            return "[FIELD] 左上右中已收到，等待新鲜的里程计数据"
+        if not self.still:
+            return "[FIELD] 左上右中已收到，等待底盘静止及有效 TF（至少 0.6 秒）"
+        if not self.loc_ready:
+            return "[FIELD] 底盘已静止，等待三帧激光匹配和 AMCL 定位确认"
+        if self.get_map_pose() is None:
+            return "[FIELD] 定位已确认，等待 map 到底盘的 TF 更新"
+        return "[FIELD] 定位已确认，等待 Nav2 激活"
+
+
     def run(self) -> int:
         course_name, wps = load_slalom_waypoints(Path(self.args.semantics_file))
+        metadata = yaml.safe_load(Path(self.args.semantics_file).read_text())
+        if metadata.get("map_id") != "field_20261223_235945":
+            raise ValueError("Wrong site map for this runner")
+        zone_path = (
+            Path(self.args.semantics_file).parent / metadata["starting_zones_file"]
+        )
+        self.start_zone = StartingZoneSpec.from_json_file(
+            zone_path, metadata["default_team"]
+        )
+        if self.start_zone.map_id != metadata["map_id"]:
+            raise ValueError("start zone / course mismatch")
+        if not self.args.wait_for_rc or not self.args.wait_for_localization:
+            raise ValueError(
+                "The RC and localization gates are required for this field"
+            )
         bt_path = Path(self.args.bt_xml)
         if not bt_path.is_file():
             self.get_logger().error(f"[SLALOM] BT XML not found: {bt_path}")
@@ -405,17 +591,14 @@ class SlalomAssessmentRunner(Node):
         )
 
         # 1. Wait for Nav2 action server AND bt_navigator ACTIVE lifecycle state
-        self.get_logger().info("[SLALOM] 等待 Nav2 bt_navigator 激活上线...")
+        self.get_logger().info(self._startup_status())
         last_log = 0.0
         while rclpy.ok():
             rclpy.spin_once(self, timeout_sec=0.05)
-            if (
-                self.nav_client.wait_for_server(timeout_sec=0.2)
-                and self.is_bt_navigator_active()
-            ):
+            if self.nav_client.server_is_ready() and self.is_bt_navigator_active():
                 break
             if time.monotonic() - last_log > 2.0:
-                self.get_logger().info("[SLALOM] 等待 Nav2 生命周期节点激活 (bt_navigator)...")
+                self.get_logger().info(self._startup_status())
                 last_log = time.monotonic()
         if not rclpy.ok():
             return 130
@@ -427,7 +610,7 @@ class SlalomAssessmentRunner(Node):
             while rclpy.ok() and not self.is_localized():
                 rclpy.spin_once(self, timeout_sec=0.05)
                 if time.monotonic() - last_log > 2.0:
-                    self.get_logger().info("[SLALOM] 等待 AMCL / correlative_2d 定位锁定...")
+                    self.get_logger().info(self._startup_status())
                     last_log = time.monotonic()
             if not rclpy.ok():
                 return 130
@@ -455,6 +638,8 @@ class SlalomAssessmentRunner(Node):
                     and conn
                     and (not estop)
                     and nav_on
+                    and self.still
+                    and self.in_start_side()
                     and self.motion_fresh()
                     and (not self.args.wait_for_localization or self.is_localized())
                 ):
@@ -467,17 +652,32 @@ class SlalomAssessmentRunner(Node):
                     ready_since = None
                     if time.monotonic() - last_log > 2.0:
                         self.get_logger().info(
-                            f"[SLALOM] 定位已就绪，请将遥控器拨到【左上+右中/右上】自动开跑 "
-                            f"(当前: src={src}, connected={conn}, estop={estop}, nav={nav_on})..."
+                            f"[SLALOM] 定位已就绪，须在右侧起跑区内，NDJ【左上+右中】稳定 0.3 s 后自动开跑 "
+                            f"(in_start_side={self.in_start_side()} src={src}, connected={conn}, estop={estop}, nav={nav_on})..."
                         )
                         last_log = time.monotonic()
             if not rclpy.ok():
                 return 130
 
-        if self.args.wait_for_localization and not self.is_localized():
+        if (
+            not self.still
+            or not self.in_start_side()
+            or not self.switch_permitted()
+            or not self.is_localized()
+        ):
             self.get_logger().error("[SLALOM] 起步前定位失效，未发送导航任务")
             return 4
-        return self._drive(wps, bt_path)
+        # A car that starts farther down the approach straight must not
+        # reverse toward the old setup point. Never remove a post waypoint.
+        launch_pose = self.get_map_pose()
+        if launch_pose is None or not self.start_zone.contains_footprint(
+            *launch_pose[:2]
+        ):
+            return 4
+        prefix = approach_skip(wps, launch_pose)
+        if prefix:
+            self.get_logger().info("[SLALOM] 已到接近点前方，从第一根桩的入口开始")
+        return self._drive(wps[prefix:], bt_path)
 
     def _restart_clear(self, grid):
         """Require a fresh local map and clearance outside the swept body."""
@@ -595,6 +795,11 @@ class SlalomAssessmentRunner(Node):
                         handle = pending = result = recheck = None
                         samples.clear()
                     if pending is None:
+                        if not retried and (
+                            not self.in_start_side() or not self.is_localized()
+                        ):
+                            log.error("[FIELD] 起点或重定位条件失效，拒绝发车")
+                            return 4
                         dispatched = now
                         self.publish_limits()
                         pending = self.nav_client.send_goal_async(goal)
@@ -604,6 +809,18 @@ class SlalomAssessmentRunner(Node):
                             log.error("[SLALOM] Nav2 拒绝本次路线")
                             return 1
                         result = handle.get_result_async()
+                        if (
+                            not self._selected()
+                            or not self.is_localized()
+                            or (
+                                not retried
+                                and (not self.still or not self.in_start_side())
+                            )
+                        ):
+                            log.error("[FIELD] 发车时状态无效，保持零速")
+                            return 4
+                        self.released_at = self.get_clock().now().nanoseconds
+                        self.drive_enabled = True
                     if handle is None and now - dispatched > 2.0:
                         log.error("[SLALOM] Nav2 未确认请求")
                         return 1
@@ -656,6 +873,8 @@ class SlalomAssessmentRunner(Node):
                         last_report = now
                     if result is None or not result.done():
                         continue
+                    if self.drive_enabled:
+                        self._disarm()
                     response = result.result()
                     if (
                         response
@@ -721,6 +940,7 @@ class SlalomAssessmentRunner(Node):
                         return 6
                 return 130
             finally:
+                self._disarm()
                 if rclpy.ok():
                     if pending is not None and handle is None:
                         until = time.monotonic() + 1.0
@@ -744,7 +964,7 @@ def main():
     )
     parser.add_argument(
         "--semantics-file",
-        default=str(share_dir / "map/reality/slalom_6m_20261222.semantics.yaml"),
+        default=str(share_dir / "map/reality/field_20261223_235945.semantics.yaml"),
         help="Path to <world>.semantics.yaml containing slalom_course.waypoints",
     )
     parser.add_argument(
@@ -787,6 +1007,7 @@ def main():
     rc = 1
     try:
         rc = node.run()
+        node.wait_until_manual()
     except KeyboardInterrupt:
         rc = 130
     finally:

@@ -34,6 +34,11 @@ def generate_launch_description():
         ),
         launch_arguments={
             "slam": "False",
+            "use_referee_color": "False",
+            "auto_local_localization": "True",
+            "init_gimbal_scan": "False",
+            "auto_global_localization": "False",
+            "localizer_backend": "correlative_2d",
             "world": world,
             "use_robot_state_pub": use_robot_state_pub,
             "use_rviz": use_rviz,
@@ -80,8 +85,8 @@ def generate_launch_description():
         [
             DeclareLaunchArgument(
                 "world",
-                default_value="slalom_6m_20261222",
-                choices=["slalom_6m_20261222", "slalom_6m_20261222_return"],
+                default_value="field_20261223_235945",
+                choices=["field_20261223_235945"],
                 description="Slalom map name in map/reality/ (must have <world>.semantics.yaml with slalom_course)",
             ),
             DeclareLaunchArgument(
@@ -96,15 +101,17 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument("use_rviz", default_value="True"),
             DeclareLaunchArgument("use_robot_state_pub", default_value="True"),
-            DeclareLaunchArgument("wait_for_rc", default_value="True"),
+            DeclareLaunchArgument(
+                "wait_for_rc", default_value="True", choices=["True"]
+            ),
             DeclareLaunchArgument(
                 "params_file",
                 default_value=os.path.join(
-                    bringup_dir, "config", "reality", "nav2_params_slalom.yaml"
+                    bringup_dir, "config", "reality", "nav2_params_field.yaml"
                 ),
             ),
             recorder,
-            nav_launch,
             slalom_runner,
+            nav_launch,
         ]
     )

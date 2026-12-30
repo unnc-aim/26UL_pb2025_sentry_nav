@@ -414,7 +414,12 @@ controller_server:
       collision_reaction_time: 0.12
       continuous_tracking: True
       tracking_prediction_horizon: 0.15
-      command_response_s: 0.19
+      command_response_s: 0.16
+      steer_response_s: 0.035
+      drive_response_s: 0.185
+      steer_rate_rad_s: 9.5
+      clearance_cost: 85.0
+      auto_separate: True
 
 local_costmap:
   local_costmap:
