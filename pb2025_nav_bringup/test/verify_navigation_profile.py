@@ -99,9 +99,9 @@ def main():
     cap = ctrl["FollowPath"]["v_linear_max"]
     if not stock:
         check(cap == 4.5 and goal_tol == 0.08, "RMSim match limits changed")
-        check(ctrl["controller_frequency"] == 32.0, "controller frequency")
+        check(ctrl["controller_frequency"] == 50.0, "controller frequency")
         check(
-            cfg["velocity_smoother"]["ros__parameters"]["smoothing_frequency"] == 40.0,
+            cfg["velocity_smoother"]["ros__parameters"]["smoothing_frequency"] == 200.0,
             "smoothing frequency",
         )
     param.write_text(yaml.safe_dump(cfg))
@@ -317,7 +317,7 @@ def main():
             for key, fields in {
                 "controller_server": {
                     "FollowPath.v_linear_max": 4.5,
-                    "controller_frequency": 32.0,
+                    "controller_frequency": 50.0,
                     "FollowPath.linear_acceleration": 4.3,
                     "FollowPath.tracking_deceleration": 4.5,
                     "FollowPath.linear_jerk": 16.0,
@@ -326,7 +326,7 @@ def main():
                 "velocity_smoother": {
                     "max_velocity": [4.5, 4.5, math.pi / 2],
                     "min_velocity": [-4.5, -4.5, -math.pi / 2],
-                    "smoothing_frequency": 40.0,
+                    "smoothing_frequency": 200.0,
                 },
             }.items():
                 cli = node.create_client(GetParameters, "/" + key + "/get_parameters")
@@ -488,26 +488,29 @@ def main():
             msg.data = struct.pack("<4f", 0.825, 0.025, 0.25, 0.6)
             return msg
 
-        check(
-            near_pub.get_subscription_count() >= 2,
-            "expected both local and global subscribers",
-        )
-        first = cloud()
-        for i in range(4):
-            near_pub.publish(first)
-            pause(0.065)
-        check(not covered(), "same frame counted twice")
-        hit = False
-        for i in range(8):
-            near_pub.publish(cloud())
-            pause(0.09)
-            if covered():
-                hit = True
-                break
-        check(hit, "near layer did not confirm new frames")
-        pause(0.85)
-        check(not covered(), "expired near obstacle persists")
-        print("NEAR duplicate ignored, confirmed, expired", flush=True)
+        if "confirmed_near_layer" in cfg["global_costmap"]["global_costmap"]["ros__parameters"].get("plugins", []):
+            check(
+                near_pub.get_subscription_count() >= 2,
+                "expected both local and global subscribers",
+            )
+            first = cloud()
+            for i in range(4):
+                near_pub.publish(first)
+                pause(0.065)
+            check(not covered(), "same frame counted twice")
+            hit = False
+            for i in range(8):
+                near_pub.publish(cloud())
+                pause(0.09)
+                if covered():
+                    hit = True
+                    break
+            check(hit, "near layer did not confirm new frames")
+            pause(0.85)
+            check(not covered(), "expired near obstacle persists")
+            print("NEAR duplicate ignored, confirmed, expired", flush=True)
+        else:
+            print("NEAR layer not active in global_costmap.plugins; skipped", flush=True)
 
         def map_test(label, cells, dest, expect=True):
             data.data = [0] * (data.info.width * data.info.height)

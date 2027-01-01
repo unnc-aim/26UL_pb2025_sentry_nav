@@ -515,6 +515,8 @@ def generate_launch_description():
                         res_init_y,
                         "--initial-yaw",
                         res_init_yaw,
+                        "--default-team",
+                        default_team,
                         "--use-referee-color",
                         use_referee_color,
                         "--referee-color-topic",

@@ -161,6 +161,8 @@ def main():
     parser.add_argument('--initial-x', type=float, default=-0.50)
     parser.add_argument('--initial-y', type=float, default=0.91)
     parser.add_argument('--initial-yaw', type=float, default=0.05)
+    parser.add_argument('--default-team', type=str, choices=['red', 'blue'], default='blue',
+                        help='Default team side when referee color is disabled or unknown')
     parser.add_argument('--use-referee-color', type=_parse_bool, default=False,
                         help='Select red/blue spawn prior from /referee/parsed/common/self_color (True/False)')
     parser.add_argument('--referee-color-topic', type=str, default='/referee/parsed/common/self_color',
@@ -206,7 +208,7 @@ def main():
                         help='Optional Blue-side box half-size X (m); falls back to --zone-half-x')
     parser.add_argument('--blue-zone-half-y', type=float, default=None,
                         help='Optional Blue-side box half-size Y (m); falls back to --zone-half-y')
-    parser.add_argument('--correlative-timeout', type=float, default=8.0,
+    parser.add_argument('--correlative-timeout', type=float, default=12.0,
                         help='Max seconds to wait for correlative_2d multi-frame consensus before fallback')
     parser.add_argument('--correlative-frames', type=int, default=3,
                         help='Consecutive consistent scans required for correlative_2d consensus')
@@ -244,20 +246,54 @@ def main():
     node.create_subscription(PoseWithCovarianceStamped, 'amcl_pose', poses.append, 10)
     node.create_subscription(LaserScan, 'obstacle_scan', scans.append,
         QoSProfile(depth=1,reliability=ReliabilityPolicy.BEST_EFFORT))
-    state={'stable':False,'at':0.0}
+    ext_state = {'seen': False, 'stable': False, 'at': 0.0}
     def on_stationary(msg):
-        state.update(stable=msg.data,at=time.monotonic())
-    node.create_subscription(Bool,'field/start_stationary',on_stationary,1)
-    def held():return state['stable'] and time.monotonic()-state['at']<.5
-    if not args.starting_zones_file or args.globalize or args.localizer_backend != 'correlative_2d':
-        raise RuntimeError('Expected a field start zone and local scan matching')
+        ext_state.update(seen=True, stable=bool(msg.data), at=time.monotonic())
+    ext_stationary_sub = node.create_subscription(Bool, 'field/start_stationary', on_stationary, 1)
+    local_tf_window = deque(maxlen=60)
+
     def odom_at(stamp):
-        return planar(buffer.lookup_transform('odom','base_footprint',Time.from_msg(stamp)))
+        return planar(buffer.lookup_transform('odom', 'base_footprint', Time.from_msg(stamp)))
+
     def fresh_tf():
-        tf=buffer.lookup_transform('odom','base_footprint',Time())
-        age=(node.get_clock().now().nanoseconds - Time.from_msg(tf.header.stamp).nanoseconds)*1e-9
-        if not -.05<=age<.2:raise ValueError("No fresh base transform")
+        tf = buffer.lookup_transform('odom', 'base_footprint', Time())
+        age = (node.get_clock().now().nanoseconds - Time.from_msg(tf.header.stamp).nanoseconds) * 1e-9
+        if not -0.05 <= age < 0.30:
+            raise ValueError("No fresh base transform")
         return tf
+
+    def using_external_stationary():
+        return ext_state['seen'] or node.count_publishers('field/start_stationary') > 0
+
+    def local_stationary():
+        try:
+            tf = fresh_tf()
+        except Exception:
+            return False
+        now_m = time.monotonic()
+        x, y, th = planar(tf)
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(th)):
+            return False
+        if not local_tf_window or now_m - local_tf_window[-1][0] >= 0.03:
+            local_tf_window.append((now_m, x, y, th))
+        while local_tf_window and now_m - local_tf_window[0][0] > 2.5:
+            local_tf_window.popleft()
+        if len(local_tf_window) < 3 or local_tf_window[-1][0] - local_tf_window[0][0] < 0.50:
+            return False
+        xs = [s[1] for s in local_tf_window]
+        ys = [s[2] for s in local_tf_window]
+        ths = [s[3] for s in local_tf_window]
+        yaw_devs = [abs(math.atan2(math.sin(a - ths[0]), math.cos(a - ths[0]))) for a in ths]
+        return (
+            math.hypot(xs[-1] - xs[0], ys[-1] - ys[0]) < 0.025
+            and math.hypot(max(xs) - min(xs), max(ys) - min(ys)) < 0.04
+            and max(yaw_devs) < math.radians(5.0)
+        )
+
+    def held():
+        if using_external_stationary():
+            return ext_state['stable'] and (time.monotonic() - ext_state['at']) < 0.5
+        return local_stationary()
     def pump(seconds=.04):
         end=time.monotonic()+seconds
         while rclpy.ok() and time.monotonic()<end:rclpy.spin_once(node,timeout_sec=.005)
@@ -268,7 +304,7 @@ def main():
     listener = TransformListener(buffer, node)
     publisher = node.create_publisher(Bool, 'acceptance/localization_ready', 1)
     initialpose_pub = node.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
-    gimbal_scan_enabled = False
+    gimbal_scan_enabled = bool(args.gimbal_scan and GimbalCmd is not None and (args.globalize or args.localizer_backend != 'correlative_2d'))
     gimbal_scan_pub = None
     if gimbal_scan_enabled:
         gimbal_scan_qos = QoSProfile(
@@ -363,6 +399,8 @@ def main():
 
     failed = False
     converged_row = None
+    zone = None
+    map_from_odom = None
     try:
         # Wait until map, fresh scan, odom TF, and active AMCL node are ready
         deadline = time.monotonic() + 60
@@ -433,18 +471,18 @@ def main():
             if args.localizer_backend == 'correlative_2d':
                 try:
                     grid_map = OccupancyGridMap.from_ros_msg(maps[-1])
-                    if args.starting_zones_file:
-                        zone_side = selected_team if selected_team in ('red', 'blue') else 'red'
+                    zone_side = selected_team if selected_team in ('red', 'blue') else args.default_team
+                    if args.starting_zones_file and Path(args.starting_zones_file).is_file():
                         zone = StartingZoneSpec.from_json_file(args.starting_zones_file, zone_side)
                     else:
                         raw_hx = args.zone_half_x
                         raw_hy = args.zone_half_y
-                        if selected_team == 'red':
+                        if zone_side == 'red':
                             if args.red_zone_half_x is not None:
                                 raw_hx = args.red_zone_half_x
                             if args.red_zone_half_y is not None:
                                 raw_hy = args.red_zone_half_y
-                        elif selected_team == 'blue':
+                        elif zone_side == 'blue':
                             if args.blue_zone_half_x is not None:
                                 raw_hx = args.blue_zone_half_x
                             if args.blue_zone_half_y is not None:
@@ -453,7 +491,7 @@ def main():
                         hy = max(0.5, float(raw_hy))
                         zone = StartingZoneSpec(
                             map_id='runtime_box',
-                            side=selected_team,
+                            side=zone_side,
                             outer_m=(
                                 (seed_x - hx, seed_y - hy),
                                 (seed_x + hx, seed_y - hy),
@@ -463,9 +501,15 @@ def main():
                             footprint_radius_m=0.30,
                         )
                     localizer = create_starting_zone_localizer('correlative_2d', grid_map, zone)
-                    matcher=FrameAlignedMatcher(localizer)
-                    consensus=ColdStartConsensus(matcher,required_frames=max(3,args.correlative_frames))
-                    node.get_logger().info("Waiting for NDJ up/middle and stationary chassis before matching")
+                    matcher = FrameAlignedMatcher(localizer)
+                    consensus = ColdStartConsensus(matcher, required_frames=max(3, args.correlative_frames))
+                    ext_mode = using_external_stationary()
+                    report['stationary_source'] = 'field/start_stationary' if ext_mode else 'local_tf'
+                    report['zone_side'] = zone_side
+                    if ext_mode:
+                        node.get_logger().info(f"Waiting for stationary gate (field/start_stationary, side={zone_side}) before scan matching")
+                    else:
+                        node.get_logger().info(f"Waiting for stationary chassis (local TF, side={zone_side}) before scan matching")
                     save(dict(time=time.time(),candidate_stable=False,reason='waiting_for_stationary_nav'))
                     while rclpy.ok() and not held():
                         rclpy.spin_once(node,timeout_sec=.04)
@@ -530,7 +574,7 @@ def main():
                 except Exception as exc:
                     report["correlative_2d"]={"accepted":False,"reason":str(exc)}
                     raise RuntimeError(f"No verified scan alignment: {exc}") from exc
-            if not zone.contains_footprint(seed_x,seed_y):
+            if zone is not None and not zone.contains_footprint(seed_x, seed_y):
                 raise RuntimeError("Outside verified start side")
 
             report['initial_pose_prior'] = {
@@ -549,13 +593,19 @@ def main():
             while rclpy.ok() and initialpose_pub.get_subscription_count() == 0 and time.monotonic() < sub_wait_until:
                 rclpy.spin_once(node, timeout_sec=.05)
             pump()
-            tf_now=fresh_tf()
-            stamp=tf_now.header.stamp
-            seed_x,seed_y,seed_yaw=compose(map_from_odom,planar(tf_now))
-            if not held() or not zone.contains_footprint(seed_x,seed_y):
-                raise RuntimeError("Moved before AMCL seed")
-            report["alignment"]={"map_from_odom":map_from_odom,"seed":[seed_x,seed_y,seed_yaw],
-                "seed_stamp_ns":Time.from_msg(stamp).nanoseconds}
+            if map_from_odom is not None:
+                tf_now = fresh_tf()
+                stamp = tf_now.header.stamp
+                seed_x, seed_y, seed_yaw = compose(map_from_odom, planar(tf_now))
+                if not held() or (zone is not None and not zone.contains_footprint(seed_x, seed_y)):
+                    raise RuntimeError("Moved before AMCL seed")
+                report["alignment"] = {
+                    "map_from_odom": map_from_odom,
+                    "seed": [seed_x, seed_y, seed_yaw],
+                    "seed_stamp_ns": Time.from_msg(stamp).nanoseconds,
+                }
+            else:
+                stamp = node.get_clock().now().to_msg()
             prior_msg = build_initial_pose_msg(
                 stamp, seed_x, seed_y, seed_yaw,
                 seed_cov_x, seed_cov_y, seed_cov_yaw,
@@ -600,13 +650,16 @@ def main():
                 good, values = pose_status(*pair, now, initialized_at)
                 row.update(values)
                 fresh_transforms(True)
-                expect=compose(map_from_odom,odom_at(pair[0].header.stamp))
-                xy,angle=delta(expect,values['pose'])
-                now_tf=buffer.lookup_transform('map','base_footprint',Time())
-                tx,ta=delta(compose(map_from_odom,odom_at(now_tf.header.stamp)),planar(now_tf))
-                row.update(xy_residual_m=xy,yaw_residual_rad=angle,tf_residual_m=tx,tf_residual_rad=ta)
-                good=good and held() and max(xy,tx)<=.18 and max(angle,ta)<=math.radians(8.) and zone.contains_footprint(*values['pose'][:2])
-                if not good:row['reason']='Waiting for stationary AMCL / matched scan / TF agreement'
+                if map_from_odom is not None:
+                    expect = compose(map_from_odom, odom_at(pair[0].header.stamp))
+                    xy, angle = delta(expect, values['pose'])
+                    now_tf = buffer.lookup_transform('map', 'base_footprint', Time())
+                    tx, ta = delta(compose(map_from_odom, odom_at(now_tf.header.stamp)), planar(now_tf))
+                    row.update(xy_residual_m=xy, yaw_residual_rad=angle, tf_residual_m=tx, tf_residual_rad=ta)
+                    in_zone = zone is None or zone.contains_footprint(*values['pose'][:2])
+                    good = good and held() and max(xy, tx) <= 0.18 and max(angle, ta) <= math.radians(8.0) and in_zone
+                    if not good:
+                        row['reason'] = 'Waiting for stationary AMCL / matched scan / TF agreement'
 
                 stable_since = (steady_now if stable_since is None else stable_since) if good else None
                 row['candidate_stable'] = stable_since is not None and steady_now - stable_since >= args.stable_seconds
