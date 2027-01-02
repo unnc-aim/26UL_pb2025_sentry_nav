@@ -964,7 +964,7 @@ def main():
     )
     parser.add_argument(
         "--semantics-file",
-        default=str(share_dir / "map/reality/field_20261223_235945.semantics.yaml"),
+        default=str(share_dir / "map/reality/field_20261223_235945/field_20261223_235945.semantics.yaml"),  # [2027-01-02] 按图分目录
         help="Path to <world>.semantics.yaml containing slalom_course.waypoints",
     )
     parser.add_argument(

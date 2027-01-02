@@ -19,5 +19,8 @@ __pycache__
 *.gv
 *.pdf
 
+# 默认忽略本地临时建图产物；需正式入库的场地地图（如 field_20261223_235945 / field_new）使用 git add -f 显式加入
 pb2025_nav_bringup/map/reality/*.yaml
 pb2025_nav_bringup/map/reality/*.pgm
+pb2025_nav_bringup/map/reality/*/*.yaml
+pb2025_nav_bringup/map/reality/*/*.pgm

@@ -1,4 +1,105 @@
-# pb2025_sentry_nav
+# pb2025_sentry_nav（UNNC-AIM 哨兵实车导航栈）
+
+> **说明（2027-01-02 更新）**：本仓库 Fork 自深圳北理莫斯科大学北极熊战队 `SMBU-PolarBear-Robotics-Team/pb2025_sentry_nav`，**沿用了其底层 3D 感知管线与 ROS 2 Nav2 组合节点框架，但定位初始化、全局规划、局部跟踪控制、地图管理与实车参数均已大幅改造为 UNNC-AIM 哨兵 RMSim 实车体系**。  
+> 下文前半部分为**当前实车真正使用的架构与完整操作手册（建图 → 保存 → 配置红蓝重定位 → 启动导航）**；原北极熊上游 README 保留在文末仅作历史框架参考，**切勿直接照搬文末的旧版 `small_gicp` / 仿真命令**。
+
+---
+
+## UNNC-AIM 哨兵实车导航说明
+
+### 1. 与北极熊（PolarBear）上游的关系与核心差异
+
+我们**保留**了北极熊成熟稳定的底层框架与接口规范：
+- **底层感知前置管线**：`livox_ros_driver2`（Mid-360）→ `point_lio`（3D 激光惯性里程计）→ `loam_interface` → `terrain_analysis` / `terrain_analysis_ext`（地面分割与障碍高度提取）→ `pointcloud_to_laserscan`（输出 2D `obstacle_scan`）→ 代价地图 `pb_nav2_costmap_2d::IntensityVoxelLayer`。
+- **Nav2 组合节点骨架与 TF/话题约定**：`bringup_launch.py` / `navigation_launch.py` / `localization_launch.py` 及 `gimbal_yaw_fake`、`cloud_registered`、`obstacle_scan`、`cmd_vel_nav2_result` 约定。
+
+在此框架之上，实车核心导航能力已**全面替换为队内 RMSim 体系**（`pb_nav2_plugins`、`pb_omni_pid_pursuit_controller` 已 Fork 为队内专属仓库独立维护，仅保留原包名）：
+
+| 模块 | 北极熊上游原版 | 当前实车（`feat/rmsim-nav`）实际运行 |
+| :--- | :--- | :--- |
+| **冷启动重定位** | 3D `small_gicp_relocalization` | 2D `AMCL` + 自研 `correlative_2d` 起跑区扫描匹配（`amcl_initializer.py` + `starting_zone_localizer.py` + `field_alignment.py`） |
+| **全局路径规划** | 原生 `ThetaStarPlanner` | `pb_nav2_plugins::ClearancePlanner`（Theta* + 净空优化 + 受阻终点环搜 + 窄路回退） |
+| **局部跟踪控制** | `OmniPidPursuitController` | `pb_omni_pid_pursuit_controller::PredictivePursuit`（50 Hz，舵角 35 ms / 轮速 185 ms 双滞后模型 + 软净空惩罚 `clearance_cost: 85` + 贴障直线脱离恢复，上限 `4.5 m/s`） |
+| **退障恢复行为** | 原生 `nav2_behaviors/BackUp` | `pb_nav2_behaviors/BackUpFreeSpace`（可通行方向安全退障） |
+| **里程计与速度桥接** | 原版 `sensor_scan_generation` / `fake_vel_transform` | 新增 `independent_odometry` 独立高频里程计、`0.15 s` 航向预测与导航参考朝向发布 |
+| **实车参数与地图管理** | 平铺 `nav2_params.yaml` + 平铺地图 | 统一默认参数 `config/reality/nav2_params_rmsim.yaml`；按**一图一文件夹** `map/reality/<world>/` 管理并配套一键存图脚本 |
+
+> 注：仓库中保留的 `small_gicp_relocalization`、`pb_teleop_twist_joy`、`ign_sim_pointcloud_tool` 及仿真 launch 均为上游继承包，**实车默认不启动**。
+
+---
+
+### 2. 实车完整使用流程（建图 → 保存 → 配红蓝重定位 → 启动导航）
+
+所有终端操作前先加载环境：
+```bash
+source /opt/ros/humble/setup.bash
+source ~/sentry_ws/install/setup.bash
+```
+
+#### Step 1：启动 SLAM 建图
+确保无其他导航进程在跑，启动实车建图模式（`slam:=True` 以起点 `(0, 0, 0)` 为零点，由 `point_lio` + `slam_toolbox` 异步在线 2D 建图）：
+```bash
+ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py   slam:=True use_robot_state_pub:=True
+```
+将遥控器拨至**左中（手操）**，缓慢推车遍历整个场地与拐角，在 RViz 中确认轮廓清晰无重影。
+
+#### Step 2：一键保存完整地图目录（不要关闭建图终端，另开终端）
+```bash
+ros2 run pb2025_nav_bringup save_reality_map.py <world>
+```
+该脚本会自动完成全部收尾工作：
+1. 创建目录 `pb2025_nav_bringup/map/reality/<world>/`；
+2. 调用 `nav2_map_server map_saver_cli` 保存 `<world>.pgm` 与 `<world>.yaml`；
+3. 按实际保存的地图边界，在同目录生成完备模板 `<world>.semantics.yaml` 和 `<world>.starting_zones.json`（默认保护已有文件不被覆盖，需强行重建模板可加 `--overwrite-templates`）；
+4. 自动同步 `install/pb2025_nav_bringup/share/.../map/reality/<world>/` 软链接，**存完无需手动重编即可直接启动导航**。
+
+常用可选参数：
+- `--default-team {blue,red}`：设置默认阵营（默认 `blue`）；
+- `--zone-half-x 2.0 --zone-half-y 2.0`：调整初始模板搜索区半宽（米，自动钳位在地图边界内）；
+- `--skip-map-saver`：跳过保存栅格图，仅为已有 `.pgm`/`.yaml` 补齐模板并刷新软链。
+
+#### Step 3：配置红/蓝方 2D 初始重定位与语义点
+每张地图自成独立文件夹（同时向后兼容旧平铺路径与短文件名 `map.yaml` / `semantics.yaml` / `starting_zones.json`）：
+```text
+pb2025_nav_bringup/map/reality/<world>/
+├── <world>.pgm                  # 2D 栅格图
+├── <world>.yaml                 # 分辨率与原点元数据
+├── <world>.semantics.yaml       # default_team、红/蓝 spawns (x,y,yaw,zone_half)、semantic_points
+└── <world>.starting_zones.json  # 红/蓝精确多边形搜索区 (outer_m / holes_m)
+```
+生效优先级：
+- **`correlative_2d` 搜索区域**：若存在 `<world>.starting_zones.json`（且 `.semantics.yaml` 指向或同目录自动命中），优先按 JSON 里对应阵营的 `outer_m` 多边形做 360° 粗精扫描匹配；否则退回用 `.semantics.yaml` 里 `spawns.{red,blue}` 的 `(x, y)` ± `(zone_half_x, zone_half_y)` 矩形框。
+- **比赛提示**：正式对称赛场开启 `use_referee_color:=True` 时，请把 `<world>.starting_zones.json` 里 `blue` 与 `red` 的 `outer_m` 按各自半场出生区拆开，避免对称场地重定位锁到对面半场。
+- 直接修改已有 `.semantics.yaml` / `.starting_zones.json` 内容立即生效（symlink 安装）；若是**手动新建**了地图目录/文件，执行一次 `cd ~/sentry_ws && colcon build --packages-select pb2025_nav_bringup --symlink-install` 刷新软链。
+
+#### Step 4：启动实车自主导航
+```bash
+# 场地调试（不依赖裁判系统阵营话题，按 semantics.yaml 的 default_team 重定位）
+ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py   slam:=False world:=field_new use_robot_state_pub:=True use_referee_color:=False
+
+# 正式比赛（接入裁判系统，自动按 /referee/parsed/common/self_color 选择红/蓝方重定位区域）
+ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py   slam:=False world:=field_new use_robot_state_pub:=True use_referee_color:=True
+```
+启动后保持车辆静止约 1 秒，`amcl_initializer.py` 会自动完成静止检测 → 三帧激光里程计对齐 → `correlative_2d` 匹配 → 下发 `/initialpose` 并确认 AMCL 收敛。
+
+---
+
+### 3. 现行配置、脚本与测评工具速查
+
+- **实车 Nav2 参数（`pb2025_nav_bringup/config/reality/`）**：
+  - `nav2_params_rmsim.yaml`：**通用实车默认配置**（直出 `/cmd_vel`）；
+  - `nav2_params_field.yaml`：**四桩绕桩专项测评专用**（输出 `field/velocity_candidate`，经由评估节点做遥控器发车门控中继）；
+  - `mid360_user_config.json`：Mid-360 雷达网络配置。
+- **核心脚本（`pb2025_nav_bringup/scripts/`）**：
+  - `amcl_initializer.py`、`starting_zone_localizer.py`、`field_alignment.py`：冷启动 2D 重定位三件套；
+  - `save_reality_map.py`：建图后一键建目录、存图、生成模板与同步软链；
+  - `run_slalom_assessment.py`：仅配合 `rm_slalom_assessment_launch.py` 与 `rmsim_motion_trace` 做四桩绕桩自动验收录波，常规比赛不运行。
+- **整车联调与底盘/自瞄操作**：详见顶层工作区主手册 [../../README.md](../../README.md) 与导航迁移记录 [pb2025_nav_bringup/NAVIGATION_MIGRATION.md](./pb2025_nav_bringup/NAVIGATION_MIGRATION.md)。
+
+---
+
+## 附：原北极熊上游 README（历史参考）
+
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Build and Test](https://github.com/SMBU-PolarBear-Robotics-Team/pb2025_sentry_nav/actions/workflows/build_and_test.yml/badge.svg)](https://github.com/SMBU-PolarBear-Robotics-Team/pb2025_sentry_nav/actions/workflows/build_and_test.yml)
@@ -213,7 +314,7 @@ use_robot_state_pub:=True
 |  |  | 在实车模式，`world` 参数名称与栅格地图和先验点云图的文件名称相同 | string | "" |
 | 🤖 🖥️ | `map` | 要加载的地图文件的完整路径。默认路径自动基于 `world` 参数构建 | string | 仿真: [rmuc_2025.yaml](./pb2025_nav_bringup/map/simulation/rmuc_2025.yaml); 实车: 自动填充 |
 | 🤖 🖥️ | `prior_pcd_file` | 要加载的先验 pcd 文件的完整路径。默认路径自动基于 `world` 参数构建 | string | 仿真: [rmuc_2025.pcd](./pb2025_nav_bringup//pcd/reality/); 实车: 自动填充 |
-| 🤖 🖥️ | `params_file` | 用于所有启动节点的 ROS2 参数文件的完整路径 | string | 仿真: [nav2_params.yaml](./pb2025_nav_bringup/config/simulation/nav2_params.yaml); 实车: [nav2_params.yaml](./pb2025_nav_bringup/config/reality/nav2_params.yaml) |
+| 🤖 🖥️ | `params_file` | 用于所有启动节点的 ROS2 参数文件的完整路径 | string | 仿真: [nav2_params.yaml](./pb2025_nav_bringup/config/simulation/nav2_params.yaml); 实车: [nav2_params_rmsim.yaml](./pb2025_nav_bringup/config/reality/nav2_params_rmsim.yaml) |
 | 🤖🖥️ | `rviz_config_file` | 要使用的 RViz 配置文件的完整路径 | string | [nav2_default_view.rviz](./pb2025_nav_bringup/rviz/nav2_default_view.rviz) |
 | 🤖 🖥️ | `autostart` | 自动启动 nav2 栈 | bool | True |
 | 🤖 🖥️ | `use_composition` | 是否使用 Composable Node 形式启动 | bool | True |

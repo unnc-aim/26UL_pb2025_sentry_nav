@@ -129,23 +129,19 @@ def generate_launch_description():
     declare_world_cmd = DeclareLaunchArgument(
         "world",
         default_value="map_full2",
-        description="Select world name matching map/reality/<world>.yaml (and optional <world>.semantics.yaml)",
+        description="Select world name matching map/reality/<world>/<world>.yaml (with flat fallback)",
     )
 
     declare_map_semantics_file_cmd = DeclareLaunchArgument(
         "map_semantics_file",
         default_value="",
-        description="Optional per-map semantics YAML; defaults to <map_stem>.semantics.yaml next to map YAML if present",
+        description="Optional per-map semantics YAML; defaults to <map_stem>.semantics.yaml or semantics.yaml next to map YAML",
     )
 
     declare_map_yaml_cmd = DeclareLaunchArgument(
         "map",
-        default_value=[
-            TextSubstitution(text=os.path.join(bringup_dir, "map", "reality", "")),
-            world,
-            TextSubstitution(text=".yaml"),
-        ],
-        description="Full path to map file to load",
+        default_value="",
+        description="Optional explicit path to map YAML (empty = auto-resolve from world under map/reality/<world>/)",
     )
 
     declare_prior_pcd_file_cmd = DeclareLaunchArgument(
@@ -397,15 +393,31 @@ def generate_launch_description():
         def _pick(cli_str, fallback_val):
             return cli_str if cli_str != "" else str(fallback_val)
 
-        map_path = Path(_val(map_yaml_file))
+        # [2027-01-02] 优先按 map/reality/<world>/<world>.yaml（及 map.yaml）按文件夹查找，同时兼容旧平铺路径
+        explicit_map = _val(map_yaml_file)
+        if explicit_map:
+            map_path = Path(explicit_map)
+        else:
+            world_name = _val(world)
+            map_root = Path(bringup_dir) / "map" / "reality"
+            map_candidates = [
+                map_root / world_name / f"{world_name}.yaml",
+                map_root / world_name / "map.yaml",
+                map_root / f"{world_name}.yaml",
+            ]
+            map_path = next((c for c in map_candidates if c.is_file()), map_candidates[0])
+
         explicit_sem = _val(map_semantics_file)
         if explicit_sem:
             sem_path = Path(explicit_sem)
             if not sem_path.is_file():
                 raise FileNotFoundError(f"Specified map_semantics_file not found: {sem_path}")
         else:
-            candidate = map_path.with_suffix(".semantics.yaml")
-            sem_path = candidate if candidate.is_file() else None
+            sem_candidates = [
+                map_path.with_suffix(".semantics.yaml"),
+                map_path.parent / "semantics.yaml",
+            ]
+            sem_path = next((c for c in sem_candidates if c.is_file()), None)
 
         sem_data = {}
         if sem_path is not None:
@@ -451,11 +463,16 @@ def generate_launch_description():
             if sem_zones:
                 zp = Path(sem_zones)
                 if not zp.is_absolute():
-                    zp = map_path.parent / zp
+                    base_dir = sem_path.parent if sem_path is not None else map_path.parent
+                    zp = base_dir / zp
                 res_zones_file = str(zp)
             else:
-                auto_zones = map_path.with_suffix(".starting_zones.json")
-                if auto_zones.is_file():
+                zone_candidates = [
+                    map_path.with_suffix(".starting_zones.json"),
+                    map_path.parent / "starting_zones.json",
+                ]
+                auto_zones = next((c for c in zone_candidates if c.is_file()), None)
+                if auto_zones is not None:
                     res_zones_file = str(auto_zones)
 
         sem_source = str(sem_path) if sem_path is not None else "builtin fallback"
@@ -477,7 +494,7 @@ def generate_launch_description():
                 "namespace": namespace,
                 "slam": slam,
                 "use_amcl": "True",
-                "map": map_yaml_file,
+                "map": str(map_path),
                 "prior_pcd_file": prior_pcd_file,
                 "use_sim_time": use_sim_time,
                 "params_file": params_file,

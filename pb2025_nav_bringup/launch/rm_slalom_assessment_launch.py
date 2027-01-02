@@ -1,12 +1,18 @@
 # One-command RMUL 2027 Complete-Form 6m x 1m Slalom Assessment Launch
 import os
+from pathlib import Path
 import time
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, Shutdown
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+    Shutdown,
+)
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, TextSubstitution
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 
@@ -22,11 +28,41 @@ def generate_launch_description():
     wait_for_rc = LaunchConfiguration("wait_for_rc")
     params_file = LaunchConfiguration("params_file")
 
-    semantics_file = [
-        TextSubstitution(text=os.path.join(bringup_dir, "map", "reality", "")),
-        world,
-        TextSubstitution(text=".semantics.yaml"),
-    ]
+    def _build_slalom_runner(context):
+        # [2027-01-02] 优先按 map/reality/<world>/<world>.semantics.yaml（及 semantics.yaml）查找，兼容旧平铺路径
+        world_name = str(world.perform(context)).strip()
+        map_root = Path(bringup_dir) / "map" / "reality"
+        candidates = [
+            map_root / world_name / f"{world_name}.semantics.yaml",
+            map_root / world_name / "semantics.yaml",
+            map_root / f"{world_name}.semantics.yaml",
+        ]
+        sem_path = next((c for c in candidates if c.is_file()), candidates[0])
+        return [
+            Node(
+                package="pb2025_nav_bringup",
+                executable="run_slalom_assessment.py",
+                name="rmul_slalom_assessment_runner",
+                output="screen",
+                on_exit=Shutdown(reason="Slalom runner exited"),
+                arguments=[
+                    "--log-dir",
+                    output,
+                    "--semantics-file",
+                    str(sem_path),
+                    "--bt-xml",
+                    os.path.join(
+                        bringup_dir, "behavior_trees", "slalom_through_poses.xml"
+                    ),
+                    "--speed-limit",
+                    speed_limit,
+                    "--spin-speed",
+                    spin_speed,
+                    "--wait-for-rc",
+                    wait_for_rc,
+                ],
+            )
+        ]
 
     nav_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -59,27 +95,7 @@ def generate_launch_description():
         arguments=[os.path.join(output, "motion.csv")],
         output="screen",
     )
-    slalom_runner = Node(
-        package="pb2025_nav_bringup",
-        executable="run_slalom_assessment.py",
-        name="rmul_slalom_assessment_runner",
-        output="screen",
-        on_exit=Shutdown(reason="Slalom runner exited"),
-        arguments=[
-            "--log-dir",
-            output,
-            "--semantics-file",
-            semantics_file,
-            "--bt-xml",
-            os.path.join(bringup_dir, "behavior_trees", "slalom_through_poses.xml"),
-            "--speed-limit",
-            speed_limit,
-            "--spin-speed",
-            spin_speed,
-            "--wait-for-rc",
-            wait_for_rc,
-        ],
-    )
+    slalom_runner = OpaqueFunction(function=_build_slalom_runner)
 
     return LaunchDescription(
         [
@@ -87,7 +103,7 @@ def generate_launch_description():
                 "world",
                 default_value="field_20261223_235945",
                 choices=["field_20261223_235945"],
-                description="Slalom map name in map/reality/ (must have <world>.semantics.yaml with slalom_course)",
+                description="Slalom map name in map/reality/<world>/ (must have <world>.semantics.yaml or semantics.yaml with slalom_course)",
             ),
             DeclareLaunchArgument(
                 "speed_limit",

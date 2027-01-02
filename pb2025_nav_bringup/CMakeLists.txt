@@ -8,6 +8,7 @@ install(PROGRAMS
   scripts/starting_zone_localizer.py
   scripts/field_alignment.py
   scripts/run_slalom_assessment.py
+  scripts/save_reality_map.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

@@ -1,0 +1,23 @@
+# Per-map semantic spawn & relocalization configuration for field_new
+# Automatically loaded when launching rm_navigation_reality_launch.py with world:=field_new
+map_id: field_new
+default_team: blue
+spawns:
+  blue:
+    x: -4.98
+    y: 0.70
+    yaw: -0.72
+    zone_half_x: 4.5
+    zone_half_y: 2.25
+  red:
+    x: 0.00
+    y: 0.60
+    yaw: -1.57
+    zone_half_x: 4.5
+    zone_half_y: 2.25
+starting_zones_file: field_new.starting_zones.json
+semantic_points:
+  start_left: {x: -4.98, y: 0.70, yaw: -0.72}
+  start_right: {x: 0.00, y: 0.60, yaw: -1.57}
+  waypoint_1: {x: -4.274, y: -1.666, yaw: 0.0}
+  waypoint_2: {x: -1.977, y: -6.080, yaw: 0.0}

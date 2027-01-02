@@ -58,9 +58,9 @@ def main():
             "Wrong overlay: " + pkg,
         )
     profile = sys.argv[3] if len(sys.argv) > 3 else "nav2_params_rmsim.yaml"
+    # [2027-01-02] 已清理旧版 nav2_params.yaml / nav2_params_fast_3p0.yaml，仅保留现行 RMSim 配置
     check(
-        profile
-        in ("nav2_params_rmsim.yaml", "nav2_params.yaml", "nav2_params_fast_3p0.yaml"),
+        profile in ("nav2_params_rmsim.yaml",),
         "unexpected profile",
     )
     stock = profile != "nav2_params_rmsim.yaml"

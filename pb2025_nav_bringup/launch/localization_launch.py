@@ -201,7 +201,7 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "params_file",
                 default_value=os.path.join(
-                    bringup_dir, "config", "reality", "nav2_params.yaml"
+                    bringup_dir, "config", "reality", "nav2_params_rmsim.yaml"  # [2027-01-02] 已清理旧版 nav2_params.yaml
                 ),
             ),
             DeclareLaunchArgument("autostart", default_value="True"),

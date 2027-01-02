@@ -53,3 +53,9 @@ done
 - **验证结果**：
   - 隔离闭环（`ROS_LOCALHOST_ONLY=1`）：C++ 单测 `test_predictive` / `swept_footprint` 与 `verify_navigation_profile.py` 全部通过；校准后响应较旧基线快 `0.50 s`（`18.18 s` vs `18.68 s`，峰值 `4.03 m/s`，最小净空 `0.452 m`，0 HOLD、0 自交）；`gap = 0.309 / 0.314 m` 完整触发 `SEPARATE -> SEPARATE complete` 并跑完全程，`0.282 / 0.298 m` 严格拒绝分离，动态障碍墙/中止/丢里程计/撤档全部通过。
   - 实车连续 3 趟全程验证（`20261224_012306`、`023322`、`024151`）：34 航点全部一次通过，无擦桩、未触发贴桩恢复；轮速起步至进入终点 `0.30 m` 约 `18.09–18.45 s`（至 Nav2 `Reached the goal!` `0.08 m` 约 `19.40–19.87 s`），峰值速度 `3.94–4.03 m/s`，终点误差 `0.059–0.097 m`，四桩最小中心净空 `0.362–0.533 m`。
+
+## 2027-01-02 实车配置清理、分图目录管理与一键存图
+
+- **清理冗余实车 Nav2 参数**：删除不再使用的 4 份历史配置（`nav2_params.yaml`、`nav2_params_fast_3p0.yaml`、`nav2_params_slalom.yaml`、`nav2_params_rmsim_smooth.yaml`），`config/reality/` 收口为通用默认 `nav2_params_rmsim.yaml` 与绕桩测评专用 `nav2_params_field.yaml`；同步更新 `localization_launch.py` 默认路径与 `verify_navigation_profile.py` 白名单。
+- **地图按独立目录管理（`map/reality/<world>/`）**：将实车地图及其 `.semantics.yaml`、`.starting_zones.json` 归拢到各自文件夹，更新 `rm_navigation_reality_launch.py`、`rm_slalom_assessment_launch.py`、`run_slalom_assessment.py` 与 `.gitignore`（优先按文件夹解析，兼容短文件名与旧平铺路径）。
+- **新增一键存图脚本**：新增 `pb2025_nav_bringup/scripts/save_reality_map.py`（`ros2 run pb2025_nav_bringup save_reality_map.py <world>`），建图后一键建目录、调用 `map_saver_cli`、生成按图边界钳位的红/蓝重定位模板（不覆盖已有文件）并自动同步 `install/` 软链；同步更新 `pb2025_sentry_nav/README.md` 说明与北极熊上游框架差异及完整实车建图/导航流程。

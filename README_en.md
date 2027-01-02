@@ -215,7 +215,7 @@ Launch arguments are largely common to both simulation and physical robot. Howev
 |  |  | In reality, the `world` parameter name is the same as the file names of the grid map and prior pointcloud map | string | "" |
 | 🤖 🖥️ | `map` | Full path to map file to load. The path is constructed based on the `world` parameter | string | Simulation: [rmuc_2025.yaml](./pb2025_nav_bringup/map/simulation/rmuc_2025.yaml); Reality: AUTO_FILL |
 | 🤖 🖥️ | `prior_pcd_file` | Full path to prior pcd file to load. The path is constructed based on the `world` parameter | string | Simulation: [rmuc_2025.pcd](./pb2025_nav_bringup//pcd/reality/); Reality: AUTO_FILL |
-| 🤖 🖥️ | `params_file` | Full path to the ROS2 parameters file to use for all launched nodes | string | Simulation: [nav2_params.yaml](./pb2025_nav_bringup/config/simulation/nav2_params.yaml); Reality: [nav2_params.yaml](./pb2025_nav_bringup/config/reality/nav2_params.yaml) |
+| 🤖 🖥️ | `params_file` | Full path to the ROS2 parameters file to use for all launched nodes | string | Simulation: [nav2_params.yaml](./pb2025_nav_bringup/config/simulation/nav2_params.yaml); Reality: [nav2_params_rmsim.yaml](./pb2025_nav_bringup/config/reality/nav2_params_rmsim.yaml) |
 | 🤖🖥️ | `rviz_config_file` | Full path to the RViz config file to use | string | [nav2_default_view.rviz](./pb2025_nav_bringup/rviz/nav2_default_view.rviz) |
 | 🤖 🖥️ | `autostart` | Automatically startup the nav2 stack | bool | True |
 | 🤖 🖥️ | `use_composition` | Whether to use composed bringup | bool | True |
